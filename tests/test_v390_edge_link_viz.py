@@ -124,6 +124,7 @@ def _make_link(
     *,
     ego: Any = None,
     producer: Optional[Any] = None,
+    sim_id: str = "sim-b4-1",
     **edge_overrides: Any,
 ) -> tuple[EdgeLinkRuntime, Any]:
     """构造链路运行时并注入生产者桩。
@@ -137,7 +138,7 @@ def _make_link(
     runner = None if ego is None else SimpleNamespace(ego_vehicle=ego)
     link = EdgeLinkRuntime(
         _settings(**edge_overrides),
-        sim_id="sim-b4-1",
+        sim_id=sim_id,
         runner_provider=lambda: runner,
         scene_id="scene-b4",
         map_id="Town03",
@@ -152,6 +153,16 @@ def _control(seq: int, linear_x: float = 1.5, angular_z: float = 0.2) -> bytes:
     return json.dumps(
         {"linear_x": linear_x, "angular_z": angular_z, "seq": seq, "wall_ts_ns": seq}
     ).encode("utf-8")
+
+
+def _session_boots(producer: Any) -> int:
+    """统计已发出的 session boot 帧数（从上行信封解析，不依赖内部计数）。"""
+    count = 0
+    for _topic, value in producer.sent:
+        frame = json.loads(value.decode("utf-8"))
+        if frame.get("stream") == "session" and frame.get("meta", {}).get("phase") == "boot":
+            count += 1
+    return count
 
 
 def _status_payload(**overrides: Any) -> SimStatusPayload:
@@ -516,6 +527,96 @@ class TestFirstControlTimeout:
     def test_stats_expose_timeout_setting(self, monkeypatch: pytest.MonkeyPatch) -> None:
         link, _ = _make_link(_Clock(), monkeypatch, first_control_timeout_s=45.0)
         assert link.stats["first_control_timeout_s"] == 45.0
+
+
+class TestBootResendAndGroupIsolation:
+    """V3.10.3：首帧控制未到前每 2 s 重发 boot；控制消费组按实例隔离。
+
+    实机两轮同源现象：车端 `sil_bridge` 晚加入（进程刚起 / 正则订阅尚未发现
+    新的 `sim_id` Topic）时，只发一次的 boot 帧被错过 → 车端永不 active →
+    整场 0 控制；而各轮共用消费组时，上一轮被强杀的僵尸成员还会把分区分配
+    拖过 30 s 首帧控制窗口。
+    """
+
+    def test_boot_resent_every_2s_while_waiting(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = _Clock()
+        link, producer = _make_link(clock, monkeypatch, ego=SimpleNamespace())
+        link.step(0.02)
+        assert _session_boots(producer) == 1
+
+        clock.advance(1.0)
+        link.step(0.02)
+        assert _session_boots(producer) == 1  # 未满周期，不重发
+
+        clock.advance(1.1)  # 累计 2.1s
+        link.step(0.02)
+        assert _session_boots(producer) == 2
+
+        clock.advance(2.0)
+        link.step(0.02)
+        assert _session_boots(producer) == 3
+        assert link.stats["boot_resends"] == 2
+
+    def test_resend_stops_after_first_control(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        clock = _Clock()
+        link, producer = _make_link(clock, monkeypatch, ego=SimpleNamespace())
+        link.step(0.02)
+        clock.advance(2.0)
+        link.step(0.02)
+        assert _session_boots(producer) == 2
+
+        link._handle_control(_control(1, linear_x=1.0))  # noqa: SLF001
+        for _ in range(5):
+            clock.advance(2.0)
+            link.step(0.02)
+        assert _session_boots(producer) == 2  # 会话已绑定，不再重发
+
+    def test_resend_does_not_reset_first_control_timer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """重发只是幂等信令：不得把首帧超时计时重新起算。"""
+        clock = _Clock()
+        link, _ = _make_link(
+            clock, monkeypatch, ego=SimpleNamespace(), first_control_timeout_s=3.0
+        )
+        link.step(0.02)
+        clock.advance(2.1)
+        link.step(0.02)  # 中间重发过一次
+        clock.advance(1.0)  # 距首个 step 已 3.1s
+        control = link.step(0.02)
+        assert control is not None
+        assert control.fatal is True
+
+    def test_control_group_is_per_instance(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first, _ = _make_link(_Clock(), monkeypatch, sim_id="sim-a")
+        second, _ = _make_link(_Clock(), monkeypatch, sim_id="sim-b")
+        assert first.control_group_id == "carla-edge-control-sim-a"
+        assert first.control_group_id != second.control_group_id
+        assert first.stats["control_group_id"] == "carla-edge-control-sim-a"
+
+    def test_group_id_kept_when_already_instance_scoped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """显式下发已含 sim_id 的组名时不得再拼一次（平台覆盖幂等）。"""
+        link, _ = _make_link(
+            _Clock(), monkeypatch, sim_id="sim-a", control_group_id="grp-sim-a"
+        )
+        assert link.control_group_id == "grp-sim-a"
+
+    def test_group_id_template_substituted_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """支持 ``{sim_id}`` 模板：显式写模板也不得二次追加。"""
+        link, _ = _make_link(
+            _Clock(), monkeypatch, sim_id="sim-a", control_group_id="grp-{sim_id}"
+        )
+        assert link.control_group_id == "grp-sim-a"
 
 
 class TestRecordSizeGate:
@@ -1134,7 +1235,8 @@ class TestSessionSignalling:
         assert meta["watchdog_ms"] == 500
         assert link.stats["boot_sent"] is True
 
-    def test_boot_sent_only_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_boot_not_resent_within_period(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """V3.10.3：同一时刻反复 step 不得刷 boot（重发由 2 s 周期驱动）。"""
         link, producer = _make_link(_Clock(), monkeypatch, ego=SimpleNamespace())
         link.step(0.02)
         link.step(0.02)
@@ -1300,7 +1402,8 @@ class TestKafkaBuilderKwargs:
         link, _producer, _consumer = _make_unstarted_link(_Clock(), monkeypatch)
         link._build_consumer()  # noqa: SLF001
         assert topics == ["carla.sim-b4-1.edge_control"]
-        assert captured["group_id"] == "carla-edge-control"
+        # V3.10.3：组名追加 sim_id（每轮 Topic 不同，共用组会被上一轮僵尸成员拖住分区分配）
+        assert captured["group_id"] == "carla-edge-control-sim-b4-1"
         assert captured["auto_offset_reset"] == "latest"
         assert captured["enable_auto_commit"] is True
 

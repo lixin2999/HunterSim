@@ -87,6 +87,9 @@ _TOPIC_CREATE_TIMEOUT_MS = 10_000
 _SEND_ERROR_LOG_INTERVAL_S = 10.0
 _SIZE_DROP_LOG_INTERVAL_S = 10.0
 
+#: 首帧控制到达前的 boot 重发周期（秒）：车端晚加入也不会漏掉会话信令。
+_BOOT_RESEND_INTERVAL_S = 2.0
+
 
 @dataclass(frozen=True)
 class EdgeControl:
@@ -182,6 +185,8 @@ class EdgeLinkRuntime:
 
         # 会话/看门狗状态
         self._boot_sent = False
+        self._last_boot_ts: Optional[float] = None
+        self._boot_resends = 0
         self._stop_sent = False
         self._interrupted = False
         self._waiting_first = True
@@ -229,6 +234,24 @@ class EdgeLinkRuntime:
     def control_topic(self) -> str:
         """控制下行 Topic 全名。"""
         return self._edge_settings.control_topic_template.format(sim_id=self._sim_id)
+
+    @property
+    def control_group_id(self) -> str:
+        """控制下行消费组全名：``<模板>-<sim_id>``（每实例独立）。
+
+        sim_id 每轮都变、Topic 随之变化；若各轮共用同一消费组，上一轮进程被
+        强杀会留下僵尸成员，新一轮要等 member 超时才能拿到分区（实测可拖过
+        30 s 首帧控制窗口，表现为「车端在发、仿真端 control_received=0」）。
+        带上 sim_id 后每轮都是全新消费组，分区分配即时完成。
+        """
+        base = self._edge_settings.control_group_id
+        if not self._sim_id:
+            return base
+        if "{sim_id}" in base:
+            return base.format(sim_id=self._sim_id)
+        if self._sim_id in base:
+            return base
+        return f"{base}-{self._sim_id}"
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
 
@@ -361,7 +384,7 @@ class EdgeLinkRuntime:
 
         kwargs: dict[str, Any] = {
             "bootstrap_servers": self._settings.kafka.bootstrap_servers.split(","),
-            "group_id": self._edge_settings.control_group_id,
+            "group_id": self.control_group_id,
             "auto_offset_reset": "latest",
             "enable_auto_commit": True,
             "value_deserializer": lambda v: v,
@@ -508,6 +531,15 @@ class EdgeLinkRuntime:
             if not self._boot_sent:
                 self._send_session("boot")
                 self._boot_sent = True
+                self._last_boot_ts = now
+            elif self._boot_resend_due(now):
+                # V3.10.3：车端可能晚加入（进程刚起 / 正则订阅尚未发现新 sim_id
+                # 的 Topic），而 boot 帧只发一次 → 车端 SessionState 永不 active，
+                # 整场零控制。首帧控制到达前按 _BOOT_RESEND_INTERVAL_S 重发；
+                # 车端对同 sim_id 的重复 boot 幂等（不重置看门狗与计数）。
+                self._send_session("boot", announce=False)
+                self._boot_resends += 1
+                self._last_boot_ts = now
             self._publish_ego_state()
             watchdog_s = self._edge_settings.watchdog_ms / 1000.0
             if self._last_control_recv_ts is None:
@@ -561,6 +593,18 @@ class EdgeLinkRuntime:
                 self._sim_id,
             )
         return True
+
+    def _boot_resend_due(self, now: float) -> bool:
+        """首帧控制到达前是否需要重发 boot（V3.10.3，幂等信令）。
+
+        一旦收到任何控制帧就停止重发：此时车端已绑定会话，boot 已无意义，
+        继续发只会白占上行带宽。
+        """
+        if self._last_control_recv_ts is not None:
+            return False
+        if self._last_boot_ts is None:
+            return True
+        return (now - self._last_boot_ts) >= _BOOT_RESEND_INTERVAL_S
 
     def status_override(self) -> Optional[tuple[str, Optional[str]]]:
         """看门狗/等待态 → PAUSED + 原因；控制正常流动时 None（运行器自行上报）。"""
@@ -701,8 +745,13 @@ class EdgeLinkRuntime:
 
     # ── 会话信令 ────────────────────────────────────────────────────────────
 
-    def _send_session(self, phase: str) -> None:
-        """发送会话 boot/stop 帧（调用方持锁）。"""
+    def _send_session(self, phase: str, *, announce: bool = True) -> None:
+        """发送会话 boot/stop 帧（调用方持锁）。
+
+        Args:
+            phase: ``boot`` / ``stop``。
+            announce: 是否落 INFO；重发的 boot 只留 DEBUG，避免每 2 s 刷屏。
+        """
         meta: dict[str, Any] = {
             "phase": phase,
             "sim_id": self._sim_id,
@@ -723,7 +772,10 @@ class EdgeLinkRuntime:
             "payload_b64": "",
         }
         self._send(envelope)
-        logger.info("EdgeLink session %s: sim_id=%s scene=%s", phase, self._sim_id, self._scene_id)
+        if announce:
+            logger.info("EdgeLink session %s: sim_id=%s scene=%s", phase, self._sim_id, self._scene_id)
+        else:
+            logger.debug("EdgeLink session %s resend: sim_id=%s", phase, self._sim_id)
 
     # ── 控制下行消费 ────────────────────────────────────────────────────────
 
@@ -883,8 +935,10 @@ class EdgeLinkRuntime:
                 "sim_id": self._sim_id,
                 "sensor_topic": self.sensor_topic,
                 "control_topic": self.control_topic,
+                "control_group_id": self.control_group_id,
                 "control_source": "edge_link",
                 "boot_sent": self._boot_sent,
+                "boot_resends": self._boot_resends,
                 "waiting_first_control": self._waiting_first,
                 "watchdog_tripped": self._interrupted,
                 "watchdog_ms": self._edge_settings.watchdog_ms,

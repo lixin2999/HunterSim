@@ -5419,3 +5419,54 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `deployment_and_operations.md`：版本头 → V3.10.2；新增 `### V3.10.1 → V3.10.2` 升级章节（定性 / 变更摘要 / 升级 / 验收 / 回滚 / 遗留）。
 - `docs/单机部署指南.md`：版本头 → V3.10.2（三处）+ `huntersim version` 校验值。
 - `pyproject.toml`：`version` 3.10.1 → **3.10.2**。
+
+---
+
+## V3.10.3 — 真 SIL「车端在发、仿真端收不到」两端修复（boot 重发 + 控制消费组隔离）
+
+**发布日期**：2026-12-01
+**版本定位**：问题修复（patch）。V3.9.2 的首帧控制超时在实机连续两轮都触发了，但面板只剩一句 `edge_control_unavailable`，把两个独立的可修缺陷盖在同一个结论下：① 会话 boot 帧**只发一次**，车端晚启动（或 librdkafka 正则订阅还没发现新 `sim_id` 的 Topic）就永久错过它，车端 `SessionState` 永不 active → 整场 `pop_control()` 返回 None；② 控制下行消费组**全局共享** `carla-edge-control`，上一轮被强杀的进程留下僵尸成员，新一轮的分区分配要等 member 超时。本版两端各改一处：仿真端重发 boot + 消费组按实例隔离（本仓），车端 `auto.offset.reset` 改 `earliest` + 元数据刷新降到 5 s（HunterEdge 仓，需同步升级）。
+
+### 背景（实机日志逐条对应）
+
+| 现象 | 定性 |
+|------|------|
+| `control_received=0 steps=827` + 30 s 后 `edge_control_unavailable` | boot 只占 offset 0 一帧；车端若在场景开跑后才起（或元数据刷新未到），`auto.offset.reset=latest` 让它从**最新**开始消费，boot 已被跳过 |
+| 车端 `/cmd_vel` 20 Hz 有输出，日志却是 `控制=0`、`rejected_frames` 持续上涨 | `SessionState.accepts()` 要求收到 boot 才 active；未 active 时控制帧全计入 rejected，`pop_control()` 恒 None |
+| 面板 14:01:37 才出现分区分配，而场景 14:01:09 已判 fail | 共用消费组的残留成员持有分区直到 `session.timeout.ms`（15 s）+ rebalance，整段跨过 30 s 首帧窗口 |
+
+### 变更（仿真端，本仓）
+
+1. **boot 帧在首帧控制到达前每 2 s 幂等重发**（`cloud/edge_link.py`）：新增 `_BOOT_RESEND_INTERVAL_S = 2.0`；`step()` 里 `_boot_resend_due(now)` 成立时调 `_send_session("boot", announce=False)` 并累加 `_boot_resends`。重发只留 DEBUG（首次仍 INFO），**不动** `_first_step_ts`，所以首帧超时计时不受影响；一收到任何控制帧即停发。
+2. **控制下行消费组每实例独立**：新增 `EdgeLinkRuntime.control_group_id` 属性 = `{EDGE_LINK_CONTROL_GROUP_ID}-{sim_id}`（配置值本身含 `{sim_id}` 模板或已含 sim_id 时不重复拼接），`_build_consumer()` 改用它；`stats` 新增 `control_group_id` / `boot_resends` 两键（viz 完整诊断可见，平台精简 11 键不变）。
+3. **配置语义澄清**：`EdgeLinkSettings.control_group_id` 描述改为「组 ID **模板**，实际组名追加 `-{sim_id}`」，默认值不变（仍 `carla-edge-control`）。
+
+### 变更（车端，HunterEdge 仓需同步升级）
+
+- `hunter_agents/sil_bridge_agent/sil_bridge_agent/sil_bridge_agent.py` 传感器消费者：`auto.offset.reset` `latest` → **`earliest`**（新 Topic 的 offset 0 就是 boot 帧），并新增 `topic.metadata.refresh.interval.ms=5000`（librdkafka 默认 300 s，会把 30 s 首帧窗口整个吞掉）。对应单测断言同步改为 `earliest` + `5000`。
+- **代价与约束**：`earliest` 意味着桥接长时间停机期间产生的历史 Topic 会被回放（先吃到旧会话的 boot）。因此车端 `sil-bridge` 必须 systemd 常驻（`Restart=on-failure`，模板见 `scripts/sil-bridge.service`），不要「跑一轮起一次」；常驻时它持续提交位点，不会堆积历史。
+
+### 验证
+
+- 全量 `pytest`：**1844 passed**（基线 1838 + 6 条新守卫）；`flake8 src tests` **exit=0**；`mypy src` **Success（93 文件）**。
+- 新增守卫 `tests/test_v390_edge_link_viz.py::TestBootResendAndGroupIsolation`（6 项）：2 s 重发周期、收到控制后停发、重发不重置首帧超时、消费组每实例隔离、组名已含 sim_id 不重复拼、`{sim_id}` 模板只替换一次；同时把 `test_boot_sent_only_once` 更名 `test_boot_not_resent_within_period`（语义从「只发一次」改为「同一时刻不刷屏」），`test_consumer_kwargs` 的组名断言改为实例级。
+- 实机验收（下一轮）：仿真端日志只应有 1 条 INFO `EdgeLink session boot`；车端 `sil_bridge` 日志出现 `session active: sim_id=...`；`control_received` 在 5~10 s 内 >0；面板可读 `boot_resends`（期望 0~2）与 `control_group_id`（带 sim_id 后缀）。
+
+### 分发
+
+镜像 tag `hunter-sim:3.10.3`；`pyproject.toml` 版本 `3.10.3`。
+
+### 向后兼容与行为变化
+
+- **接口零影响**：未新增环境变量；平台报文精简 11 键不变；`/viz` HTML/CSS/`app.js` 未改。
+- **行为变化**：① 首帧控制未到期间，上行每 2 s 多一帧 boot（< 200 B，30 s 窗口内最多 15 帧）；② Kafka 侧每轮出现一个新消费组名，旧组随实例下线过期（不累积分区）；③ 现场若已经在 `EDGE_LINK_CONTROL_GROUP_ID` 里写了 `{sim_id}` 模板，行为等价。
+- **未修**：本轮仍留 `ego_speed_stuck` 噪声与 depth 流（1280×720×32FC1 → base64 4.9 MB）超 1 MiB 必丢两条，需单独版本评估（前者等车端控制真正闭环后再看，后者要改流分辨率或 broker `message.max.bytes`）。
+
+### 文档同步明细
+
+- `README.md`：当前版本 → 3.10.3；历史句补 V3.10.3（boot 2 s 幂等重发 + 消费组每实例独立）；测试计数 1838 → 1844。
+- `user_manual.md`：版本头 → V3.10.3；§5.11 补 `boot_resends`/`control_group_id` 判读与「车端 active 才收控制」的判据；§11 新增 `control_received=0` 排障 FAQ。
+- `deployment_and_operations.md`：版本头 → V3.10.3；新增 `### V3.10.2 → V3.10.3` 升级章节（定性 / 变更摘要 / 车端同步 / 升级 / 验收 / 回滚 / 遗留）。
+- `docs/单机部署指南.md`：版本头 → V3.10.3（三处）+ `huntersim version` 校验值。
+- `docs/真 SIL 全栈闭环（接入 HunterEdge）.md`：补「第三轮实机联调收口（V3.10.3）」小节（两端 diff 与验收锚点）。
+- `pyproject.toml`：`version` 3.10.2 → **3.10.3**。

@@ -432,7 +432,10 @@ class EdgeLinkSettings(BaseSettings):
     )
     control_group_id: str = Field(
         "carla-edge-control",
-        description="控制下行消费组 ID（每实例独立消费最新指令）",
+        description=(
+            "控制下行消费组 ID 模板（实际组名追加 -{sim_id}，每实例独立消费最新指令；"
+            "共用组时上一轮残留成员会把分区分配拖过首帧控制超时窗口）"
+        ),
     )
     # ── 各流上行限频（带宽默认档：rgb/depth/lidar 10Hz、imu 50Hz、ego_state 20Hz）──
     rgb_fps: float = Field(10.0, gt=0.0, le=60.0, description="rgb(JPEG) 上行帧率上限")
