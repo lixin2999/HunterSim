@@ -1038,6 +1038,13 @@ class SimulationExecutor:
         ego = _runner_ego_state(runner)
         if ego:
             fields["ego_state"] = ego
+        # 参与者数量以运行器实时快照为准（已生成参与者 + 自车）：场景装配后
+        # 参与者可能动态生成/销毁，创建时写入的声明数会过期甚至停在 0，
+        # 面板就会与「交通参与者」列表的 1/1 自相矛盾。
+        actor_states = _runner_actor_states(runner)
+        if actor_states:
+            spawned = [state for state in actor_states if state.get("spawned", True)]
+            fields["actors_count"] = len(spawned) + 1
         # V3.8.18：运行期录制态随进度周期回写（payload 累计字节，仅作进度参考；
         # 终态由 _close_recording 回写文件实际大小）。
         recorder = context.recorder

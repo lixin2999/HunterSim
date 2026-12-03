@@ -5470,3 +5470,67 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `docs/单机部署指南.md`：版本头 → V3.10.3（三处）+ `huntersim version` 校验值。
 - `docs/真 SIL 全栈闭环（接入 HunterEdge）.md`：补「第三轮实机联调收口（V3.10.3）」小节（两端 diff 与验收锚点）。
 - `pyproject.toml`：`version` 3.10.2 → **3.10.3**。
+
+---
+
+## V3.10.4 — `/viz` 实例卡显示口径修复（更新时间 / 航向单位 / 参与者数 / SIL 最新指令）
+
+**发布日期**：2026-12-03
+**版本定位**：问题修复（patch）。现场截图的红框「更新时间」直接上屏成 `2026-12-03 21:18:42.918243+08:00` 一类原始 ISO8601（带微秒与时区），同时审计发现实例卡还有三处会误导现场判读的数字：自车「航向」把弧度当度显示（1.57 rad → 1.6°）、「参与者」停在创建时的 0 而左侧交通参与者已显示 `1/1 已生成`、真 SIL 未收到任何控制帧时「最新指令」却显示 `v 0.00 · ω 0.00`。本版只改显示层与进度字段刷新，不动平台接口契约。
+
+### 问题背景（截图逐项对应）
+
+| 现象 | 定性 |
+|------|------|
+| 红框「更新时间」为 `2026-12-03 21:18:42.918243+08:00` | `InstanceRecord.to_view()` 输出原始 ISO8601；面板直接 `payload.updated_at` 上屏，微秒/时区后缀既长又与日志本地墙钟对不上 |
+| 自车「航向」1.6°（实际约 90°） | `_get_ego_state()` 写入的 `heading/yaw` 是 `math.radians(rotation.yaw)`，`app.js` 直接拼 `°` |
+| 实例卡「参与者 0」而参与者面板 `1/1 已生成` | `actors_count` 只在创建/下发时写入，`_persist_progress()` 未随运行器快照刷新 |
+| SIL 卡「最新指令 v 0.00 m/s · ω 0.00 rad/s」 | 尚未收到控制帧时 `last_linear_x/last_angular_z` 仍是初始 0.0，显示成「已下发零速」 |
+| 个别数值出现 `-0.00` | `toFixed()` 对极小负值的格式化产物，不是真实负值 |
+
+### 变更
+
+1. **更新时间本地化（`visualization/assets/app.js`）**：新增 `parseTimestamp()` / `formatTimestamp()` / `timestampAge()`，兼容 ISO8601（`T` 或空格分隔、3/6 位微秒、`Z`/`±HH:MM`）与纯 epoch 秒；实例卡显示 `YYYY-MM-DD HH:mm:ss · N 前`，解析失败才回退原字符串。
+2. **航向按度显示（`app.js`）**：`ego_state.heading/yaw`（弧度）× `180/π` 后按度保留一位小数；缺值仍显示 `—`。加速度补上 `m/s²` 单位。
+3. **参与者数实时刷新（`platform_adapter/executor.py`）**：`_persist_progress()` 读取 `_runner_actor_states(runner)`，以 `len(已生成参与者) + 1（自车）` 回写 `actors_count`（`spawned=False` 的声明项不计）；运行器不支持该快照时保留原值。
+4. **SIL 最新指令不再伪装（`app.js`）**：`control_received === 0` 时显示「—（尚未收到控制帧）」并标黄；收到控制帧后恢复 `v ... · ω ...`。
+5. **负零归一（`app.js`）**：`num()` 把 `-0.00` / `-0` 规整为无负号文本。
+
+### 向后兼容
+
+- **平台接口零变更**：`updated_at` / `actors_count` / `ego_state.heading` 的字段与单位不变（仍为 ISO8601 UTC / 世界 Actor 数 / 弧度），仅 `/viz` 展示换算；平台与其它消费方无需改动。
+- `actors_count` 现在随进度周期（约 0.5 s）刷新，数值语义仍是「世界 Actor 数（含自车）」；无参与者的场景在运行器返回空快照时保留创建时的声明数。
+- 无新增环境变量、无数据库迁移、无产物格式变化；车端（HunterEdge）无需升级。
+
+### 验证
+
+- 全量 `pytest -q`：**1846 passed**（基线 1844 + 2 条新守卫），无失败。
+- 新增 `tests/test_viz_api.py::test_instance_panel_formats_time_and_heading`：时间格式化函数/更新时间行/弧度→度/未收到控制帧文案必须存在。
+- 新增 `tests/test_platform_adapter_executor.py::test_persist_progress_syncs_live_participant_count`：声明 0 → 实时 1 个参与者 → 落库 `actors_count == 2`。
+- `flake8 src tests`：无告警；`mypy src`：Success（93 文件）；`node --check src/hunter_sim/visualization/assets/app.js`：通过。
+
+### 实机执行
+
+1. `git pull` → `uv pip install -e .` → `huntersim version` 应为 `3.10.4` → 重启 `huntersim up`。
+2. 打开 `/viz` 后按 `Ctrl+F5` 强刷（静态资产不带指纹，旧 `app.js` 可能被缓存）。
+3. 实例卡「更新时间」应为本地 `YYYY-MM-DD HH:mm:ss · N 前`；「航向」与实际朝向一致（正东约 90.0°）。
+4. 下发含 1 个交通参与者的 SIL 场景：左侧 `1/1 已生成` 时，实例卡「参与者」应为 `2`（参与者 + 自车）。
+5. 车端未起时 SIL 卡「最新指令」应为「—（尚未收到控制帧）」，不再出现 `v 0.00`。
+
+### 分发
+
+镜像 tag `hunter-sim:3.10.4`；`pyproject.toml` 版本 `3.10.4`；wheel / 容器版本号一致。
+
+### 文档同步明细
+
+- `README.md`：当前版本 → 3.10.4；历史句补 V3.10.4（更新时间本地化、航向按度、参与者数实时刷新、SIL 未收帧文案、负零归一）；测试计数 1844 → 1846。
+- `user_manual.md`：版本头 → V3.10.4；§6.2 实例信息补显示口径；§11 新增「更新时间/航向为什么与接口原值不同」FAQ（含强刷提示）。
+- `deployment_and_operations.md`：版本头 → V3.10.4；新增 `### V3.10.3 → V3.10.4` 升级章节（定性 / 变更摘要 / 升级 / 验收 / 回滚 / 遗留）。
+- `docs/单机部署指南.md`：版本头 → V3.10.4（三处）+ `huntersim version` 校验值。
+- `pyproject.toml`：`version` 3.10.3 → **3.10.4**。
+
+### 待办 / 已知边界
+
+- 更新时间按**浏览器本地时区**显示；跨时区远程访问时以浏览器为准，接口仍返回 ISO8601 UTC。
+- 「参与者」沿用契约语义「世界 Actor 数（含自车）」，因此 1 个交通参与者时实例卡为 2；若现场希望只统计交通参与者，需要单独改字段语义（本轮未改，避免影响平台消费）。
+- 本版只修显示；SIL 整场收不到控制帧仍需按 V3.10.3 的 boot 重发 / 消费组隔离 / 车端 `earliest` 三项排查。

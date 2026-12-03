@@ -187,6 +187,23 @@ class TestPageAndAssets:
         # 切换实例必须丢弃上一场的快照，否则会把旧链路状态当成本场
         assert "state.lastEdge = null;" in script
 
+    def test_instance_panel_formats_time_and_heading(self, client: TestClient) -> None:
+        """实例卡：更新时间转本地可读格式，航向按度显示（V3.10.4）。
+
+        回归现场：更新时间直接上屏成 ``2026-12-03T13:18:42.918243+00:00``，
+        既带微秒/时区后缀，又与日志的本地时间轴对不上；``ego_state.yaw`` 是
+        弧度，面板却直接加 ``°``，航向 90° 会显示成 1.6°。
+        """
+        script = client.get("/viz/assets/app.js").text
+
+        assert "function parseTimestamp(" in script
+        assert "function formatTimestamp(" in script
+        assert "function timestampAge(" in script
+        assert '["更新时间", updatedAge' in script
+        assert "(heading * 180) / Math.PI" in script
+        # 未收到控制帧时不得把初始化 0.0 当成「已下发零速」
+        assert "—（尚未收到控制帧）" in script
+
     def test_layout_uses_single_page_scroll(self, client: TestClient) -> None:
         """整页只允许一条滚动条（V3.10.0）。
 

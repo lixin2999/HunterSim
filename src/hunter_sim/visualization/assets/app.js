@@ -90,7 +90,9 @@
     if (typeof value !== "number" || !isFinite(value)) {
       return "—";
     }
-    return value.toFixed(digits === undefined ? 2 : digits);
+    var text = value.toFixed(digits === undefined ? 2 : digits);
+    // -0.0 / -0.00 是 IEEE-754 舍入产物，不是负值；面板不应显示成「负数」。
+    return /^-0(?:\.0+)?$/.test(text) ? text.slice(1) : text;
   }
 
   function pad(value, width) {
@@ -138,6 +140,54 @@
       return minutes + "m" + pad(rest) + "s";
     }
     return rest + "s";
+  }
+
+  // 后端实例时间戳是 ISO8601（UTC，可能带微秒），直接上屏会显示成
+  // 「2026-12-03T13:18:42.918243+00:00」——又长又和日志的本地时间轴对不上。
+  // 这里统一转成浏览器本地时区的 YYYY-MM-DD HH:mm:ss，并兼容少数后端吐出的
+  // 空格分隔 / 6 位微秒写法（JS Date 对这两种格式解析不稳定）。
+  function parseTimestamp(value) {
+    if (value === undefined || value === null || value === "") {
+      return null;
+    }
+    var date;
+    if (typeof value === "number") {
+      date = new Date(value < 1e12 ? value * 1000 : value);
+    } else {
+      var text = String(value).trim();
+      text = text.replace(/^(\d{4}-\d{2}-\d{2}) /, "$1T");
+      text = text.replace(/(\.\d{3})\d+/, "$1");
+      date = new Date(text);
+    }
+    return isNaN(date.getTime()) ? null : date;
+  }
+
+  function formatTimestamp(value) {
+    var date = parseTimestamp(value);
+    if (!date) {
+      return value === undefined || value === null || value === "" ? "—" : String(value);
+    }
+    return (
+      date.getFullYear() +
+      "-" +
+      pad(date.getMonth() + 1) +
+      "-" +
+      pad(date.getDate()) +
+      " " +
+      pad(date.getHours()) +
+      ":" +
+      pad(date.getMinutes()) +
+      ":" +
+      pad(date.getSeconds())
+    );
+  }
+
+  function timestampAge(value) {
+    var date = parseTimestamp(value);
+    if (!date) {
+      return "";
+    }
+    return humanDuration(Math.max(0, (Date.now() - date.getTime()) / 1000)) + " 前";
   }
 
   function formatBytes(size) {
@@ -440,7 +490,12 @@
       ["控制频率", hzText(edge.control_hz)],
       [
         "最新指令",
-        "v " + num(edge.last_linear_x, 2) + " m/s · ω " + num(edge.last_angular_z, 2) + " rad/s"
+        // 一帧控制都没收到时，edge.last_* 仍是初始 0.0；显示成「v 0.00」会被
+        // 误读为车端下发过零速指令。明确标注「尚未收到」。
+        received === 0
+          ? "—（尚未收到控制帧）"
+          : "v " + num(edge.last_linear_x, 2) + " m/s · ω " + num(edge.last_angular_z, 2) + " rad/s",
+        received === 0 ? "warn" : ""
       ],
       [
         "上行错误",
@@ -740,6 +795,8 @@
     } else {
       recordingText = "未录制";
     }
+    var updatedAt = formatTimestamp(payload.updated_at);
+    var updatedAge = timestampAge(payload.updated_at);
     rows.push(
       ["进度", progress],
       ["仿真时间", num(payload.current_time_s, 1) + " / " + num(payload.total_time_s, 1) + " s"],
@@ -747,20 +804,24 @@
       ["碰撞", num(payload.collisions, 0)],
       ["车道侵入", num(payload.lane_invasions, 0)],
       ["录制", recordingText],
-      ["更新时间", payload.updated_at]
+      ["更新时间", updatedAge ? updatedAt + " · " + updatedAge : updatedAt]
     );
     fillKv($("instance-info"), rows);
 
     var ego = payload.ego_state || {};
     var heading = ego.heading === undefined ? ego.yaw : ego.heading;
+    // ego_state 的 heading/yaw 是弧度（CARLA rotation.yaw → radians），面板按度显示。
+    var headingDeg =
+      typeof heading === "number" && isFinite(heading) ? (heading * 180) / Math.PI : heading;
+    var accelText = num(ego.acceleration);
     fillKv($("ego-info"), [
       ["位置 x", num(ego.x) + " m"],
       ["位置 y", num(ego.y) + " m"],
       ["位置 z", num(ego.z) + " m"],
-      ["航向", num(heading, 1) + "°"],
+      ["航向", num(headingDeg, 1) + "°"],
       ["速度", num(ego.velocity) + " m/s"],
       ["转角", num(ego.steering, 3)],
-      ["加速度", num(ego.acceleration)]
+      ["加速度", accelText === "—" ? accelText : accelText + " m/s²"]
     ]);
 
     // 实例刚进入终态：停掉拉流/截图轮询，只保留原因提示

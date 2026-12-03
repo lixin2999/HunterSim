@@ -62,6 +62,7 @@ class _FakeRunner:
         self.resumed = 0
         self.stops: list[float] = []
         self.detected_events: list[Any] = []
+        self.actor_items: list[dict[str, Any]] = []
         self.on_state_change: Any = None
         self.hooks: dict[str, Any] = {}
 
@@ -87,6 +88,9 @@ class _FakeRunner:
 
     def get_ego_state(self) -> dict[str, Any]:
         return {"x": 1.0, "y": 2.0, "yaw": 0.0, "velocity": 3.0}
+
+    def actor_states(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self.actor_items]
 
 
 class _FakeProducer:
@@ -617,6 +621,29 @@ class TestStateCallbacks:
         assert current.carla_status == "RUNNING"
         assert current.ego_state["x"] == pytest.approx(1.0)
         assert context.last_progress_at > 0
+
+    def test_persist_progress_syncs_live_participant_count(
+        self, store: InstanceStore, executor: SimulationExecutor, runner: _FakeRunner
+    ) -> None:
+        """实例卡「参与者」必须与运行器参与者列表一致（含自车）。
+
+        回归现场：平台实例卡显示「参与者 0」，而左侧「交通参与者」已列出
+        ``animal-1 / 1 已生成``——创建时写入的数量过期后无人刷新。未生成
+        （``spawned=False``）的声明项不计入世界 Actor 数。
+        """
+        record = _new_record(store, status="running", carla_status="RUNNING", actors_count=0)
+        runner.snapshot = _snapshot(SceneStatus.RUNNING, progress=0.1, elapsed_seconds=3.0)
+        runner.actor_items = [
+            {"id": "animal-1", "spawned": True},
+            {"id": "animal-2", "spawned": False},
+        ]
+        context = _context(record, runner)
+
+        executor._persist_progress(context)  # noqa: SLF001
+
+        current = store.get(record.instance_id)
+        assert current is not None
+        assert current.actors_count == 2  # 1 个已生成参与者 + 自车（未生成项不计）
 
     def test_await_completion_restart_leaves_instance_active(
         self, store: InstanceStore, executor: SimulationExecutor, runner: _FakeRunner
