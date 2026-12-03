@@ -204,6 +204,25 @@ class TestPageAndAssets:
         # 未收到控制帧时不得把初始化 0.0 当成「已下发零速」
         assert "—（尚未收到控制帧）" in script
 
+    def test_instance_panel_terminal_consistency(self, client: TestClient) -> None:
+        """终态实例卡的数字不得自相矛盾（V3.10.4 实机截图）。
+
+        现场两处：① 收尾 tick 让 ``current_time_s`` 略微超过总时长，卡片显示
+        ``31.3 / 30.0 s`` 而进度已是 100%；② 场景 cleanup 后参与者快照清空，
+        左侧显示 ``声明 0 / 已生成 0``，右侧实例卡却仍是 ``参与者 7``。
+        """
+        script = client.get("/viz/assets/app.js").text
+
+        assert "function simTimeText(" in script
+        assert "simTimeText(payload.current_time_s, payload.total_time_s)" in script
+        # 数量含自车，标签必须写清楚，否则与「已生成 6」看起来矛盾
+        assert '["参与者（含自车）", num(payload.actors_count, 0)]' in script
+        # 终态参与者已回收：不得再显示 0/0/0 的「本场没下发」假象
+        assert "实例已结束，交通参与者已回收" in script
+        assert "实例已结束 · 参与者已回收" in script
+        # EdgeLink 已卸载时模块卡不能仍写「已装配」
+        assert "EdgeLink 已卸载（本场）" in script
+
     def test_layout_uses_single_page_scroll(self, client: TestClient) -> None:
         """整页只允许一条滚动条（V3.10.0）。
 

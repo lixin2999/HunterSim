@@ -5473,10 +5473,10 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 
 ---
 
-## V3.10.4 — `/viz` 实例卡显示口径修复（更新时间 / 航向单位 / 参与者数 / SIL 最新指令）
+## V3.10.4 — `/viz` 实例卡与终态面板显示口径修复（更新时间 / 航向 / 参与者 / SIL）
 
 **发布日期**：2026-12-03
-**版本定位**：问题修复（patch）。现场截图的红框「更新时间」直接上屏成 `2026-12-03 21:18:42.918243+08:00` 一类原始 ISO8601（带微秒与时区），同时审计发现实例卡还有三处会误导现场判读的数字：自车「航向」把弧度当度显示（1.57 rad → 1.6°）、「参与者」停在创建时的 0 而左侧交通参与者已显示 `1/1 已生成`、真 SIL 未收到任何控制帧时「最新指令」却显示 `v 0.00 · ω 0.00`。本版只改显示层与进度字段刷新，不动平台接口契约。
+**版本定位**：问题修复（patch）。现场截图的红框「更新时间」直接上屏成 `2026-12-03 21:18:42.918243+08:00` 一类原始 ISO8601（带微秒与时区），同时审计发现实例卡还有几处会误导现场判读的数字：自车「航向」把弧度当度显示（1.57 rad → 1.6°）、「参与者」停在创建时的 0 而左侧交通参与者已显示 `1/1 已生成`、真 SIL 未收到任何控制帧时「最新指令」却显示 `v 0.00 · ω 0.00`。V3.10.4 实机复跑又暴露终态三处矛盾：`31.3 / 30.0 s` 却 100%、参与者列表 `0/0/0` 而实例卡 `7`、模块卡写「EdgeLink 已装配」而 SIL 徽标写「已卸载」。本版只改显示层与进度字段刷新，不动平台接口契约。
 
 ### 问题背景（截图逐项对应）
 
@@ -5487,6 +5487,9 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 | 实例卡「参与者 0」而参与者面板 `1/1 已生成` | `actors_count` 只在创建/下发时写入，`_persist_progress()` 未随运行器快照刷新 |
 | SIL 卡「最新指令 v 0.00 m/s · ω 0.00 rad/s」 | 尚未收到控制帧时 `last_linear_x/last_angular_z` 仍是初始 0.0，显示成「已下发零速」 |
 | 个别数值出现 `-0.00` | `toFixed()` 对极小负值的格式化产物，不是真实负值 |
+| V3.10.4 实机：终态 `仿真时间 31.3 / 30.0 s` 但进度 100% | 收尾 tick 的 `elapsed_seconds` 略超场景上限，卡片直接原样上屏 |
+| V3.10.4 实机：终态参与者列表 `声明 0 / 已生成 0`，实例卡却 `参与者 7` | 场景 cleanup 回收 Actor 后快照清空；实例卡 `actors_count` 保留本场最后值 |
+| V3.10.4 实机：模块卡「EdgeLink 已装配」而 SIL 徽标「已卸载」 | 终态回显 `lastEdge` 快照，模块卡仍按 `enabled=true` 渲染 |
 
 ### 变更
 
@@ -5495,6 +5498,9 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 3. **参与者数实时刷新（`platform_adapter/executor.py`）**：`_persist_progress()` 读取 `_runner_actor_states(runner)`，以 `len(已生成参与者) + 1（自车）` 回写 `actors_count`（`spawned=False` 的声明项不计）；运行器不支持该快照时保留原值。
 4. **SIL 最新指令不再伪装（`app.js`）**：`control_received === 0` 时显示「—（尚未收到控制帧）」并标黄；收到控制帧后恢复 `v ... · ω ...`。
 5. **负零归一（`app.js`）**：`num()` 把 `-0.00` / `-0` 规整为无负号文本。
+6. **终态仿真时间截到上限（`app.js`）**：新增 `simTimeText()`，当 `current_time_s > total_time_s` 时显示值截到总时长（接口仍返回真实 elapsed），终态不再出现「31.3 / 30.0 s 却 100%」。
+7. **参与者标签与终态列表（`app.js`）**：实例卡标签改为「参与者（含自车）」，与左侧「已生成 6」不再看起来矛盾；实例进入终态且快照已清空时，参与者面板不再显示 `0/0/0`，改为「实例已结束 · 参与者已回收」并指向实例卡本场数量。
+8. **模块卡 SIL 状态（`app.js`）**：`edge.detached === true` 时显示「EdgeLink 已卸载（本场）」，与 SIL 徽标「SIL 已卸载」一致。
 
 ### 向后兼容
 
@@ -5504,8 +5510,9 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 
 ### 验证
 
-- 全量 `pytest -q`：**1846 passed**（基线 1844 + 2 条新守卫），无失败。
+- 全量 `pytest -q`：**1847 passed**（基线 1844 + 3 条新守卫），无失败。
 - 新增 `tests/test_viz_api.py::test_instance_panel_formats_time_and_heading`：时间格式化函数/更新时间行/弧度→度/未收到控制帧文案必须存在。
+- 新增 `tests/test_viz_api.py::test_instance_panel_terminal_consistency`：终态时间截断、参与者含自车标签、参与者回收文案、EdgeLink 已卸载文案必须存在。
 - 新增 `tests/test_platform_adapter_executor.py::test_persist_progress_syncs_live_participant_count`：声明 0 → 实时 1 个参与者 → 落库 `actors_count == 2`。
 - `flake8 src tests`：无告警；`mypy src`：Success（93 文件）；`node --check src/hunter_sim/visualization/assets/app.js`：通过。
 
@@ -5514,8 +5521,9 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 1. `git pull` → `uv pip install -e .` → `huntersim version` 应为 `3.10.4` → 重启 `huntersim up`。
 2. 打开 `/viz` 后按 `Ctrl+F5` 强刷（静态资产不带指纹，旧 `app.js` 可能被缓存）。
 3. 实例卡「更新时间」应为本地 `YYYY-MM-DD HH:mm:ss · N 前`；「航向」与实际朝向一致（正东约 90.0°）。
-4. 下发含 1 个交通参与者的 SIL 场景：左侧 `1/1 已生成` 时，实例卡「参与者」应为 `2`（参与者 + 自车）。
+4. 下发含 1 个交通参与者的 SIL 场景：左侧 `1/1 已生成` 时，实例卡「参与者（含自车）」应为 `2`（参与者 + 自车）。
 5. 车端未起时 SIL 卡「最新指令」应为「—（尚未收到控制帧）」，不再出现 `v 0.00`。
+6. 场景结束后：仿真时间不得显示成「当前 > 总时长」；参与者面板应写「实例已结束 · 参与者已回收」，而不是 `0/0/0`；模块卡 SIL 应写「EdgeLink 已卸载（本场）」。
 
 ### 分发
 
@@ -5523,7 +5531,7 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 
 ### 文档同步明细
 
-- `README.md`：当前版本 → 3.10.4；历史句补 V3.10.4（更新时间本地化、航向按度、参与者数实时刷新、SIL 未收帧文案、负零归一）；测试计数 1844 → 1846。
+- `README.md`：当前版本 → 3.10.4；历史句补 V3.10.4（更新时间本地化、航向按度、参与者数实时刷新、SIL 未收帧文案、负零归一、终态时间/参与者/EdgeLink 一致性）；测试计数 1844 → 1847。
 - `user_manual.md`：版本头 → V3.10.4；§6.2 实例信息补显示口径；§11 新增「更新时间/航向为什么与接口原值不同」FAQ（含强刷提示）。
 - `deployment_and_operations.md`：版本头 → V3.10.4；新增 `### V3.10.3 → V3.10.4` 升级章节（定性 / 变更摘要 / 升级 / 验收 / 回滚 / 遗留）。
 - `docs/单机部署指南.md`：版本头 → V3.10.4（三处）+ `huntersim version` 校验值。
@@ -5532,5 +5540,7 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 ### 待办 / 已知边界
 
 - 更新时间按**浏览器本地时区**显示；跨时区远程访问时以浏览器为准，接口仍返回 ISO8601 UTC。
-- 「参与者」沿用契约语义「世界 Actor 数（含自车）」，因此 1 个交通参与者时实例卡为 2；若现场希望只统计交通参与者，需要单独改字段语义（本轮未改，避免影响平台消费）。
+- 「参与者」沿用契约语义「世界 Actor 数（含自车）」，因此 1 个交通参与者时实例卡为 2；V3.10.4 起标签显式写「参与者（含自车）」。若现场希望只统计交通参与者，需要单独改字段语义（本轮未改，避免影响平台消费）。
+- 终态参与者快照已被 cleanup 回收，面板只保留「已回收」说明，不回填最后列表；需要逐条复盘请查本场事件/日志或录制产物。
+- 仿真时间显示在终态截到总时长；接口 `current_time_s` 仍是真实 elapsed（可能略超总时长）。
 - 本版只修显示；SIL 整场收不到控制帧仍需按 V3.10.3 的 boot 重发 / 消费组隔离 / 车端 `earliest` 三项排查。

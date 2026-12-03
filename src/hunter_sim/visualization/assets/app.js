@@ -142,6 +142,24 @@
     return rest + "s";
   }
 
+  // 仿真时间显示：收尾 tick 可能让 elapsed 略微超过场景上限（现场 31.3 / 30.0 s），
+  // 进度却已是 100%。显示层截到上限，避免「已超过总时长」的自相矛盾读数；
+  // 接口里的 current_time_s 仍是真实 elapsed。
+  function simTimeText(current, total) {
+    var shown = current;
+    if (
+      typeof current === "number" &&
+      typeof total === "number" &&
+      isFinite(current) &&
+      isFinite(total) &&
+      total > 0 &&
+      current > total
+    ) {
+      shown = total;
+    }
+    return num(shown, 1) + " / " + num(total, 1) + " s";
+  }
+
   // 后端实例时间戳是 ISO8601（UTC，可能带微秒），直接上屏会显示成
   // 「2026-12-03T13:18:42.918243+00:00」——又长又和日志的本地时间轴对不上。
   // 这里统一转成浏览器本地时区的 YYYY-MM-DD HH:mm:ss，并兼容少数后端吐出的
@@ -396,7 +414,7 @@
             "（" + num(stream.fps, 0) + " fps）"
       ],
       ["ROS 话题", ros.enabled ? published.length + " 路有数据" : "未启用"],
-      ["SIL 链路", edge.enabled ? "EdgeLink 已装配" : "未装配（脚本自车）"],
+      ["SIL 链路", edge.detached ? "EdgeLink 已卸载（本场）" : edge.enabled ? "EdgeLink 已装配" : "未装配（脚本自车）"],
       ["日志缓冲", (log.records || 0) + " / " + (log.capacity || 0)]
     ]);
     renderEdgeLink(edge, carla, platform, active);
@@ -799,8 +817,8 @@
     var updatedAge = timestampAge(payload.updated_at);
     rows.push(
       ["进度", progress],
-      ["仿真时间", num(payload.current_time_s, 1) + " / " + num(payload.total_time_s, 1) + " s"],
-      ["参与者", num(payload.actors_count, 0)],
+      ["仿真时间", simTimeText(payload.current_time_s, payload.total_time_s)],
+      ["参与者（含自车）", num(payload.actors_count, 0)],
       ["碰撞", num(payload.collisions, 0)],
       ["车道侵入", num(payload.lane_invasions, 0)],
       ["录制", recordingText],
@@ -1335,6 +1353,20 @@
     var items = payload.items || [];
     var body = $("actor-table").querySelector("tbody");
     body.textContent = "";
+    // 终态实例的参与者已被 cleanup 回收，后端快照变成空列表。直接渲染
+    // 「声明 0 / 已生成 0」会与右侧实例卡「参与者（含自车） 7」自相矛盾，
+    // 现场会误判成「本场根本没下发参与者」。这里明确说明已回收。
+    if (isTerminalInstance() && !items.length) {
+      body.appendChild(
+        emptyRow(7, "实例已结束，交通参与者已回收（本场数量见右侧实例卡）")
+      );
+      setNote("actor-summary", "实例已结束 · 参与者已回收");
+      setNote(
+        "actor-note",
+        "终态实例不再保留参与者快照；本场总数见右侧「参与者（含自车）」，明细见场景事件与仿真日志。"
+      );
+      return;
+    }
     items.forEach(function (item) {
       var row = el("tr");
       // 视区外的行标黄：一眼定位「车生成了但画面里看不到」
