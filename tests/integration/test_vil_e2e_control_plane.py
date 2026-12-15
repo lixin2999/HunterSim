@@ -206,11 +206,13 @@ def _snapshot(status: SceneStatus, progress: float = 0.0) -> SceneStateSnapshot:
 
 
 def _adapter(tmp_path: Path) -> AdapterSettings:
+    # 显式开录制：不依赖仓库根 .env（建图轮可能写 ADAPTER_RECORD_ENABLED=false）。
     return AdapterSettings(
         db_path=str(tmp_path / "adapter.db"),
         artifacts_dir=str(tmp_path / "artifacts"),
         recordings_dir=str(tmp_path / "recordings"),
         default_duration_seconds=30.0,
+        record_enabled=True,
     )
 
 

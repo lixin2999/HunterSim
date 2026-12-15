@@ -5544,3 +5544,55 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - 终态参与者快照已被 cleanup 回收，面板只保留「已回收」说明，不回填最后列表；需要逐条复盘请查本场事件/日志或录制产物。
 - 仿真时间显示在终态截到总时长；接口 `current_time_s` 仍是真实 elapsed（可能略超总时长）。
 - 本版只修显示；SIL 整场收不到控制帧仍需按 V3.10.3 的 boot 重发 / 消费组隔离 / 车端 `earliest` 三项排查。
+
+---
+
+## V3.10.5 — 真 SIL 控制消费组固定已授权组名 + 建图轮减载 + 联调启动顺序
+
+**发布日期**：2026-12-15
+**版本定位**：问题修复（patch）。第四轮真 SIL 联调暴露阻塞项：控制下行消费组被 broker 拒为 `Broker: GroupAuthorization failed`。V3.10.3 把控制消费组改为每轮新建 `carla-edge-control-<sim_id>`，但 broker 侧按固定组名给仿真端 mTLS 主体授了 `GROUP` 权限，**topic 权限 ≠ group 权限**——即使 topic `carla.sim-*.edge_control` 已授 `READ/WRITE`，控制下行仍永远收不到帧，会话建立后 `control_received` 一直为 0，60 s 后仍被判 `edge_control_unavailable`。本版改用已授权的固定 `group.id`，同步建图轮减载配置与启动顺序约束。
+
+### 问题背景（实机日志逐条对应）
+
+| 现象 | 定性 |
+|------|------|
+| 仿真端日志 `Broker: GroupAuthorization failed` | 消费组 ACL 缺失：topic 的 `READ/WRITE` 不覆盖消费组 |
+| 会话已建立但 `control_received=0`，60 s 后 `edge_control_unavailable` | 每轮新建 `carla-edge-control-<sim_id>` 未在 broker 授权列表，控制帧永远收不到 |
+| 建图轮网络/磁盘压力大（depth 4.9 MB 超限、录制切片上传） | 默认 depth 10 fps + 1 MiB 记录上限 + 录制开启不适用于建图轮 |
+| 先起车端 `hunter_sil_up.sh` 再起仿真端 | 车端 V0.3.8 可放行当轮起栈，但 60 s 后仿真端仍判 `edge_control_unavailable` |
+
+### 变更
+
+1. **控制下行消费组默认固定**（`cloud/edge_link.py`）：`EdgeLinkRuntime.control_group_id` 默认按 `EdgeLinkSettings.control_group_id` **字面值**使用（默认 `carla-edge-control`），不再每轮追加 `-{sim_id}`；仅当配置显式含 `{sim_id}` 模板时才按实例渲染（保留为现场已按前缀授 `GROUP` 权限时的 opt-in）。`start()` 日志新增 `group=`，便于现场核对实际消费组名。
+2. **消费组 ACL 授权失败给出一次性明确提示**（`cloud/edge_link.py`）：`_consume_loop` 捕获 poll 异常，识别 `GroupAuthorizationFailedError` / `GroupAuthorization failed` 文案（`_is_group_auth_error`），仅落一条 ERROR（避免 0.5 s 刷屏），提示「`topic 权限 ≠ group 权限`」、应授 `GROUP READ/DESCRIBE on <组名>`（模板写法同时给出前缀如 `grp-*`）并保留 topic `READ`，或改用 broker 已授权固定组名 `EDGE_LINK_CONTROL_GROUP_ID`。
+3. **配置语义更新**（`common/models.py`）：`EdgeLinkSettings.control_group_id` 描述改为「默认按字面值使用固定组，须与 broker 已授 GROUP 权限一致；仅显式 `{sim_id}` 模板才按实例渲染」。
+4. **建图轮减载（配置口径，无新增代码开关）**：`.env` 置 `ADAPTER_RECORD_ENABLED=false` 时 `_start_recording` 记 `skipped_disabled` 跳过开录，`record_stats` 为空使 `_upload_recording` 直接返回，**同时关闭录制与 mcap 切片上传**；配合 `EDGE_LINK_DEPTH_FPS=1` 与 `EDGE_LINK_MAX_RECORD_BYTES=8388608`（8 MiB，须 ≤ broker `message.max.bytes`）。**改完必须 `huntersim down && huntersim up`** 重启生效。
+5. **联调顺序固化到文档与模板**：先理顺仿真端 ACL 并重启 `huntersim up` 起新场景 → 再回车端跑 `hunter_sil_up.sh`；否则车端 V0.3.8 虽能放行当轮起栈，60 s 后仍会被仿真端判 `edge_control_unavailable`。
+
+### 验证
+
+- 全量 `pytest -q`：**1848 passed**（基线 1847 + 1 条新守卫：消费组 ACL 失败提示只落一条且含 `GROUP READ/DESCRIBE`、`carla-edge-control`、`topic 权限 ≠ group 权限`）；`flake8 src tests`、`mypy src` 通过。
+- 新增/改写守卫 `tests/test_v390_edge_link_viz.py`：`test_control_group_is_fixed_authorized_group`（两实例组名一致且为 `carla-edge-control`）、`test_custom_fixed_group_passed_through`（自定义固定组原样透传）、`test_group_id_template_substituted_once`（模板 opt-in 且 ACL 提示含前缀）、`test_consume_loop_group_auth_error_logs_acl_hint_once`；`test_consumer_kwargs` 组名断言改为固定组；`test_default_record_limit_is_one_mib` 改为断言字段默认值并显式传参，与本地 `.env` 解耦。
+- 录制相关测试（`test_adapter_recording_flow.py` / `test_platform_adapter_executor.py` / `integration/test_vil_e2e_control_plane.py`）显式传 `record_enabled=True`，不再受本地 `.env`（建图轮可能为 false）影响。
+- 实机验收：仿真端日志无 `Broker: GroupAuthorization failed` / `消费组授权失败`；`EdgeLink runtime started` 的 `group=carla-edge-control`；会话建立后数秒内 `control_received > 0`，不再 60 s 报 `edge_control_unavailable`。
+
+### 分发
+
+镜像 tag `hunter-sim:3.10.5`；`pyproject.toml` 版本 `3.10.5`。
+
+### 向后兼容与行为变化
+
+- **接口零影响**：未新增环境变量；平台报文与 `/viz` 资产契约不变。
+- **行为变化**：控制消费组默认名由 `carla-edge-control-<sim_id>` 回退为固定 `carla-edge-control`；V3.10.3 的每实例隔离仅在显式配置 `{sim_id}` 模板时保留。
+- **运维前置**：broker 仍需给仿真端 mTLS 主体授 `GROUP READ/DESCRIBE on carla-edge-control` 及 topic `carla.sim-*.edge_control` 的 `READ/WRITE`；`EDGE_LINK_MAX_RECORD_BYTES=8388608` 须与 broker `message.max.bytes` 同步抬高。
+- **CLI 说明**：本仓库 `huntersim` 无 `down` 子命令（仅 `up/doctor/carla-manager/probes/version/scene-check/connect`）；`huntersim down` 为现场外部编排封装，改 `.env` 后必须完整停栈再 `huntersim up` 生效。
+
+### 文档同步明细
+
+- `README.md`：当前版本 → 3.10.5；历史句补 V3.10.5（固定消费组、ACL ERROR 提示、建图轮减载与重启、联调顺序与验收）；`EDGE_LINK_` 配置表更新。
+- `user_manual.md`：版本头 → V3.10.5；§5.9 配置表与「建图轮减载与 ACL」段；§5.11 会话绑定判据；§11 新增建图轮减载/ACL 排障 FAQ。
+- `deployment_and_operations.md`：版本头 → V3.10.5；新增 `### V3.10.4 → V3.10.5` 升级章节（定性 / 变更 / 减载配置 / ACL 与顺序 / 升级 / 验收 / 回滚 / 遗留）。
+- `docs/单机部署指南.md`：版本头 → V3.10.5（三处）+ 故障速查表新增 `GroupAuthorization failed` 与建图轮减载/重启顺序两行。
+- `docs/真 SIL 全栈闭环（接入 HunterEdge）.md`：补「第四轮联调的收口（V3.10.5）」小节。
+- `.env.example`：补 V3.10.5 固定消费组与建图轮减载说明（保持极简模板 <100 行）。
+- `pyproject.toml`：`version` 3.10.4 → **3.10.5**。

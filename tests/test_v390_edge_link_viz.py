@@ -530,12 +530,14 @@ class TestFirstControlTimeout:
 
 
 class TestBootResendAndGroupIsolation:
-    """V3.10.3：首帧控制未到前每 2 s 重发 boot；控制消费组按实例隔离。
+    """V3.10.3/V3.10.5：首帧控制未到前每 2 s 重发 boot；控制消费组默认用固定已授权组。
 
     实机两轮同源现象：车端 `sil_bridge` 晚加入（进程刚起 / 正则订阅尚未发现
     新的 `sim_id` Topic）时，只发一次的 boot 帧被错过 → 车端永不 active →
-    整场 0 控制；而各轮共用消费组时，上一轮被强杀的僵尸成员还会把分区分配
-    拖过 30 s 首帧控制窗口。
+    整场 0 控制；V3.10.3 曾把控制组改成每轮追加 `-{sim_id}`，但 broker 按固定
+    组名授 GROUP ACL，每轮新组名反而触发 `Broker: GroupAuthorization failed`
+    （topic 权限 ≠ group 权限），控制下行永远收不到帧。V3.10.5 起默认按配置
+    字面值使用固定组，仅显式写 `{sim_id}` 模板时才按实例渲染。
     """
 
     def test_boot_resent_every_2s_while_waiting(
@@ -591,32 +593,35 @@ class TestBootResendAndGroupIsolation:
         assert control is not None
         assert control.fatal is True
 
-    def test_control_group_is_per_instance(
+    def test_control_group_is_fixed_authorized_group(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        """V3.10.5：默认固定组名，两实例一致，不再每轮追加 -{sim_id}。"""
         first, _ = _make_link(_Clock(), monkeypatch, sim_id="sim-a")
         second, _ = _make_link(_Clock(), monkeypatch, sim_id="sim-b")
-        assert first.control_group_id == "carla-edge-control-sim-a"
-        assert first.control_group_id != second.control_group_id
-        assert first.stats["control_group_id"] == "carla-edge-control-sim-a"
+        assert first.control_group_id == "carla-edge-control"
+        assert first.control_group_id == second.control_group_id
+        assert first.stats["control_group_id"] == "carla-edge-control"
 
-    def test_group_id_kept_when_already_instance_scoped(
+    def test_custom_fixed_group_passed_through(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """显式下发已含 sim_id 的组名时不得再拼一次（平台覆盖幂等）。"""
+        """显式配置的固定组名原样透传（即使看起来已含 sim_id 字样）。"""
         link, _ = _make_link(
             _Clock(), monkeypatch, sim_id="sim-a", control_group_id="grp-sim-a"
         )
         assert link.control_group_id == "grp-sim-a"
+        assert link.stats["control_group_id"] == "grp-sim-a"
 
     def test_group_id_template_substituted_once(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """支持 ``{sim_id}`` 模板：显式写模板也不得二次追加。"""
+        """显式 ``{sim_id}`` 模板为 opt-in：只替换一次，不再二次追加。"""
         link, _ = _make_link(
             _Clock(), monkeypatch, sim_id="sim-a", control_group_id="grp-{sim_id}"
         )
         assert link.control_group_id == "grp-sim-a"
+        assert link._group_acl_target() == "grp-sim-a（或前缀 ACL grp-*）"  # noqa: SLF001
 
 
 class TestRecordSizeGate:
@@ -669,8 +674,12 @@ class TestRecordSizeGate:
     def test_default_record_limit_is_one_mib(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """默认值须对齐 Kafka 的 ``message.max.bytes``（1 MiB），不得沿用 4 MiB。"""
-        link, _ = _make_link(_Clock(), monkeypatch)
+        """默认值须对齐 Kafka 的 ``message.max.bytes``（1 MiB），不得沿用 4 MiB。
+
+        字段默认值直接断言，避免本地 ``.env`` 的建图轮减载覆盖影响用例。
+        """
+        assert EdgeLinkSettings.model_fields["max_record_bytes"].default == 1_048_576
+        link, _ = _make_link(_Clock(), monkeypatch, max_record_bytes=1_048_576)
         assert link.stats["record_limit_bytes"] == 1_048_576
 
 
@@ -1062,6 +1071,41 @@ class TestLinkLifecycle:
         assert consumer.polls >= 2
         assert link.stats["control_received"] == 0
 
+    def test_consume_loop_group_auth_error_logs_acl_hint_once(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """V3.10.5：GroupAuthorization 失败给一条明确 ACL 提示（topic ≠ group）。"""
+
+        class GroupAuthorizationFailedError(RuntimeError):
+            pass
+
+        class _AuthFailConsumer(_Consumer):
+            def poll(self, timeout_ms: int = 0) -> dict[str, Any]:
+                self.polls += 1
+                if self.polls <= 2:
+                    raise GroupAuthorizationFailedError("Broker: GroupAuthorization failed")
+                self.on_exhausted()
+                return {}
+
+        consumer = _AuthFailConsumer()
+        link, _producer, _consumer = _make_unstarted_link(
+            _Clock(), monkeypatch, consumer=consumer
+        )
+        link._consumer = consumer  # noqa: SLF001
+        consumer.on_exhausted = link._running.clear  # noqa: SLF001
+        link._running.set()  # noqa: SLF001
+        with caplog.at_level(logging.ERROR, logger="hunter_sim.cloud.edge_link"):
+            link._consume_loop()  # noqa: SLF001
+        hints = [
+            record.getMessage()
+            for record in caplog.records
+            if "消费组授权失败" in record.getMessage()
+        ]
+        assert len(hints) == 1
+        assert "GROUP READ/DESCRIBE" in hints[0]
+        assert "carla-edge-control" in hints[0]
+        assert "topic 权限 ≠ group 权限" in hints[0]
+
     def test_step_without_bound_ego_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         link, producer, _consumer = _make_unstarted_link(_Clock(), monkeypatch)
         assert link.step(0.02) is None
@@ -1402,8 +1446,8 @@ class TestKafkaBuilderKwargs:
         link, _producer, _consumer = _make_unstarted_link(_Clock(), monkeypatch)
         link._build_consumer()  # noqa: SLF001
         assert topics == ["carla.sim-b4-1.edge_control"]
-        # V3.10.3：组名追加 sim_id（每轮 Topic 不同，共用组会被上一轮僵尸成员拖住分区分配）
-        assert captured["group_id"] == "carla-edge-control-sim-b4-1"
+        # V3.10.5：默认使用 broker 已授权的固定组名（topic 权限 ≠ group 权限）
+        assert captured["group_id"] == "carla-edge-control"
         assert captured["auto_offset_reset"] == "latest"
         assert captured["enable_auto_commit"] is True
 

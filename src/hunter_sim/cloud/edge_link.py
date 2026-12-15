@@ -237,21 +237,19 @@ class EdgeLinkRuntime:
 
     @property
     def control_group_id(self) -> str:
-        """控制下行消费组全名：``<模板>-<sim_id>``（每实例独立）。
+        """控制下行消费组全名：默认按配置字面值（已授权的固定组）。
 
-        sim_id 每轮都变、Topic 随之变化；若各轮共用同一消费组，上一轮进程被
-        强杀会留下僵尸成员，新一轮要等 member 超时才能拿到分区（实测可拖过
-        30 s 首帧控制窗口，表现为「车端在发、仿真端 control_received=0」）。
-        带上 sim_id 后每轮都是全新消费组，分区分配即时完成。
+        Kafka 的 **topic 权限 ≠ group 权限**：HunterCore 9093 面按固定消费组名
+        授予 ``GROUP READ/DESCRIBE``，每轮新建 ``carla-edge-control-<sim_id>``
+        会被 broker 拒为 ``GroupAuthorization failed``，控制下行永远收不到帧
+        （60 s 后仍被首帧控制超时判 ``edge_control_unavailable``）。因此默认
+        直接使用配置字面值；仅当显式写入 ``{sim_id}`` 模板时才按实例渲染
+        （现场确已按前缀授予 GROUP 权限时再用，避免组名膨胀与 ACL 缺口）。
         """
         base = self._edge_settings.control_group_id
-        if not self._sim_id:
-            return base
-        if "{sim_id}" in base:
+        if self._sim_id and "{sim_id}" in base:
             return base.format(sim_id=self._sim_id)
-        if self._sim_id in base:
-            return base
-        return f"{base}-{self._sim_id}"
+        return base
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
 
@@ -317,10 +315,11 @@ class EdgeLinkRuntime:
             )
             self._consumer_thread.start()
         logger.info(
-            "EdgeLink runtime started: sim_id=%s sensor=%s control=%s watchdog=%dms",
+            "EdgeLink runtime started: sim_id=%s sensor=%s control=%s group=%s watchdog=%dms",
             self._sim_id,
             self.sensor_topic,
             self.control_topic,
+            self.control_group_id,
             self._edge_settings.watchdog_ms,
         )
 
@@ -787,6 +786,7 @@ class EdgeLinkRuntime:
             logger.error("kafka-python not installed, EdgeLink control consumer disabled")
             self._running.clear()
             return
+        group_auth_hint_logged = False
         while self._running.is_set():
             consumer = self._consumer
             if consumer is None:
@@ -795,7 +795,24 @@ class EdgeLinkRuntime:
             try:
                 batches = consumer.poll(timeout_ms=200)
             except Exception as exc:  # noqa: BLE001  轮询失败退避重试，不退出循环
-                logger.warning(f"EdgeLink control poll error: {exc}")
+                if not group_auth_hint_logged and _is_group_auth_error(exc):
+                    # V3.10.5：消费组授权失败时只落一条 ERROR（避免 0.5s 刷屏），
+                    # 明确指出 GROUP ACL 与 topic ACL 是两套权限。
+                    group_auth_hint_logged = True
+                    logger.error(
+                        "EdgeLink control consumer 消费组授权失败（group=%s）：%s: %s。"
+                        "topic 权限 ≠ group 权限：请给仿真端 mTLS 主体授予 GROUP "
+                        "READ/DESCRIBE on %s（同时保留 topic %s 的 READ）；"
+                        "或改用 broker 已授权的固定组名 EDGE_LINK_CONTROL_GROUP_ID"
+                        "（不要每轮新建组）。",
+                        self.control_group_id,
+                        type(exc).__name__,
+                        exc,
+                        self._group_acl_target(),
+                        self.control_topic,
+                    )
+                else:
+                    logger.warning(f"EdgeLink control poll error: {exc}")
                 time.sleep(0.5)
                 continue
             if not batches:
@@ -803,6 +820,14 @@ class EdgeLinkRuntime:
             for messages in batches.values():
                 for msg in messages:
                     self._handle_control(msg.value)
+
+    def _group_acl_target(self) -> str:
+        """消费组 ACL 提示用的组名口径（模板写法同时给出前缀）。"""
+        base = self._edge_settings.control_group_id
+        if "{sim_id}" in base:
+            prefix = base.split("{sim_id}", 1)[0]
+            return f"{self.control_group_id}（或前缀 ACL {prefix}*）"
+        return self.control_group_id
 
     def _handle_control(self, raw: bytes) -> None:
         """解析一帧控制指令并更新最新值（按 seq 去重/丢乱序）。"""
@@ -1020,6 +1045,14 @@ def _rate_limited(now: float, last: float, fps: float) -> bool:
         return False
     tol = max(1e-9, abs(now) * 1e-15)
     return (now - last) < (1.0 / fps) - tol
+
+
+def _is_group_auth_error(exc: BaseException) -> bool:
+    """判断异常是否为消费组授权失败（kafka-python 类型或 broker 文案）。"""
+    if type(exc).__name__ == "GroupAuthorizationFailedError":
+        return True
+    text = str(exc).lower()
+    return "groupauthorization" in text or "group authorization failed" in text
 
 
 def _optional_int(value: Any) -> Optional[int]:

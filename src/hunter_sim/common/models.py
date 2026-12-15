@@ -433,8 +433,9 @@ class EdgeLinkSettings(BaseSettings):
     control_group_id: str = Field(
         "carla-edge-control",
         description=(
-            "控制下行消费组 ID 模板（实际组名追加 -{sim_id}，每实例独立消费最新指令；"
-            "共用组时上一轮残留成员会把分区分配拖过首帧控制超时窗口）"
+            "控制下行消费组 ID：默认按字面值使用，须与 broker 已授予的 GROUP "
+            "READ/DESCRIBE 权限一致（topic 权限 ≠ group 权限；每轮新建组名会触发 "
+            "GroupAuthorization failed）。仅显式写入 {sim_id} 模板时才按实例渲染"
         ),
     )
     # ── 各流上行限频（带宽默认档：rgb/depth/lidar 10Hz、imu 50Hz、ego_state 20Hz）──

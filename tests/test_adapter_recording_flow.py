@@ -116,11 +116,13 @@ def settings() -> HunterSimSettings:
 
 
 def _adapter(tmp_path: Path, retention_hours: int = 24) -> AdapterSettings:
+    # 显式开录制：不依赖仓库根 .env（建图轮可能写 ADAPTER_RECORD_ENABLED=false）。
     return AdapterSettings(
         db_path=str(tmp_path / "adapter.db"),
         artifacts_dir=str(tmp_path / "artifacts"),
         recordings_dir=str(tmp_path / "recordings"),
         recording_retention_hours=retention_hours,
+        record_enabled=True,
     )
 
 
