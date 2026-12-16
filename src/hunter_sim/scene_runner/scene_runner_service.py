@@ -18,6 +18,7 @@ import time
 
 from typing import Any, Callable, Optional
 
+from hunter_sim.common.clock import ClockHook
 from hunter_sim.common.exceptions import (
     CarlaSimulationError,
     ConfigurationError,
@@ -104,6 +105,8 @@ class SceneRunnerService:
         edge_link_sink: 真 SIL 传感器上行馈送回调（复用已编码产物）。
         edge_link_stats: 真 SIL 链路诊断回调（V3.9.0，供 sim_status/sim_telemetry
             的 ``edge_link`` 段；未装配时为 None，报文不带该段）。
+        clock_hook: 仿真时钟广播回调（V3.11.0，每 tick 后 ``(sim_time, step_id)``；
+            ROS /clock 发布等出口由 executor 装配）。
         frame_hub: 传感器帧汇聚中心（控制面 MJPEG/截图取用）。
         recorder: mcap 录制器（场景期间落盘传感器数据）。
         ros_bridge: ROS2 桥接器（可选出口）。
@@ -140,6 +143,7 @@ class SceneRunnerService:
         control_driver: Optional[Callable[[float], Any]] = None,
         edge_link_sink: Optional[Callable[..., Any]] = None,
         edge_link_stats: Optional[Callable[[], dict[str, Any]]] = None,
+        clock_hook: Optional[Callable[[float, int], None]] = None,
     ) -> None:
         self._world = world
         self._on_state_change = on_state_change
@@ -149,9 +153,12 @@ class SceneRunnerService:
         self._vehicle_id = vehicle_id
         self._scene_id = scene_id
         # VIL 扩展点：每 tick 前驱动自车位姿；每 tick 后采样；状态覆盖（数据中断→PAUSED）
-        self._pose_driver = pose_driver
+        # V3.11.0：pose_driver 经 ClockHook 包装，新签名收 (delta, sim_time, step_id)，
+        # 旧单参 hook 自动回退（签名判定一次缓存，热路径零开销）
+        self._pose_driver = ClockHook(pose_driver) if pose_driver is not None else None
         self._sample_sink = sample_sink
         self._status_provider = status_provider
+        self._clock_hook = clock_hook
         # V3.9.0 真 SIL 扩展点：外部控制驱动（车端 /cmd_vel）与传感器上行馈送。
         # control_driver 在 scenario.tick() 内调用（tick 线程=信箱 owner，直读 CARLA 安全）；
         # edge_link_sink 在编码 worker 线程调用（只做 Kafka send，不碰 CARLA）。
@@ -205,6 +212,14 @@ class SceneRunnerService:
         self._actor_state_warn_at: float = 0.0
         # Actor 数量缓存（tick 线程刷新）：sim_status 只能读缓存，读缓存不碰 CARLA
         self._actors_count_cache: int = 0
+        # V3.11.0 仿真时钟缓存（tick 线程写入，executor 进度落库/评估对齐读取）
+        self._sim_time: float = 0.0
+        self._step_id: int = 0
+
+    @property
+    def sim_clock(self) -> tuple[float, int]:
+        """当前仿真时钟 ``(sim_time, step_id)``（V3.11.0，tick 线程逐 tick 刷新）。"""
+        return (self._sim_time, self._step_id)
 
     @property
     def weather_manager(self) -> WeatherManager:
@@ -351,7 +366,43 @@ class SceneRunnerService:
         """
         return list(getattr(self._scenario, "min_distance_samples", []) or [])
 
-    def load_scene(self, config: SceneConfig, scenario: Optional[CustomScenarioBase] = None) -> None:
+    @property
+    def ttc_samples(self) -> list[float]:
+        """TTC 采样（V3.11.0，与 min_distance_samples 同源；自定义场景缺省空）。"""
+        return list(getattr(self._scenario, "ttc_samples", []) or [])
+
+    @property
+    def thw_samples(self) -> list[float]:
+        """THW 采样（V3.11.0，与 min_distance_samples 同源；自定义场景缺省空）。"""
+        return list(getattr(self._scenario, "thw_samples", []) or [])
+
+    @property
+    def tracking_samples(self) -> list[dict[str, Any]]:
+        """跟踪采样（V3.11.0，车道中心线/期望速度为真值；自定义场景缺省空）。"""
+        return list(getattr(self._scenario, "tracking_samples", []) or [])
+
+    @property
+    def vil_constraint_snapshot(self) -> dict[str, Any]:
+        """VIL 下行约束度量快照（V3.11.0；自定义场景未提供时返回空 dict）。"""
+        getter = getattr(self._scenario, "vil_constraint_snapshot", None)
+        if callable(getter):
+            try:
+                snapshot = getter()
+            except Exception as exc:  # noqa: BLE001  快照失败不阻断仿真
+                logger.debug(f"vil_constraint_snapshot failed: {exc}")
+                return {}
+            if isinstance(snapshot, dict):
+                return snapshot
+        return {}
+
+    def load_scene(
+        self,
+        config: SceneConfig,
+        scenario: Optional[CustomScenarioBase] = None,
+        *,
+        seed: Optional[int] = None,
+        case_key: str = "",
+    ) -> None:
         """加载场景配置，初始化状态机和事件检测器，并把场景落到 CARLA 世界。
 
         状态转换：CREATED → LOADING → READY。
@@ -361,6 +412,8 @@ class SceneRunnerService:
         Args:
             config: 已验证的场景配置。
             scenario: 自定义 Python 场景实例（可选，None 表示使用内置执行器）。
+            seed: 确定性种子（V3.11.0；None 时由 scene_id+case_key 派生）。
+            case_key: 用例键（suite run 区分同场景不同用例）。
 
         Raises:
             ConfigurationError: 配置无效。
@@ -401,6 +454,8 @@ class SceneRunnerService:
                 self._load_scene_impl,
                 config,
                 scenario,
+                seed,
+                case_key,
                 name="scene_load",
                 timeout=_SETUP_MAILBOX_TIMEOUT_S,
                 allow_queue=False,
@@ -409,7 +464,11 @@ class SceneRunnerService:
             raise CarlaSimulationError("scene_load", str(exc)) from exc
 
     def _load_scene_impl(
-        self, config: SceneConfig, scenario: Optional[CustomScenarioBase]
+        self,
+        config: SceneConfig,
+        scenario: Optional[CustomScenarioBase],
+        seed: Optional[int] = None,
+        case_key: str = "",
     ) -> None:
         """场景装配实体（只能经 ``load_scene`` 的信箱派发进入）。"""
         with self._lock:
@@ -449,6 +508,8 @@ class SceneRunnerService:
                     traffic_manager_port=self._traffic_manager_port,
                     control_driver=self._control_driver,
                     edge_link_sink=self._edge_link_sink,
+                    seed=seed,
+                    case_key=case_key,
                 )
             self._scenario = scenario
             self._scenario_cleaned = False
@@ -753,9 +814,11 @@ class SceneRunnerService:
 
             try:
                 # 执行场景 tick
+                # V3.11.0：sim_time = tick_count × 固定步长，全链路唯一时钟源
+                sim_time = tick_count * delta_seconds
                 if self._scenario is not None:
                     self._scenario._update_elapsed()
-                    timestamp = tick_count * delta_seconds
+                    timestamp = sim_time
 
                     # 场景自判完成（内置场景：运行时长达到 duration_seconds）
                     if self._scenario.check_finish(self._world, timestamp):
@@ -775,13 +838,21 @@ class SceneRunnerService:
 
                 # VIL：在唯一一次 world.tick() 之前应用实车位姿（禁止并行 tick 循环）
                 if self._pose_driver is not None:
-                    self._pose_driver(delta_seconds)
+                    self._pose_driver(delta_seconds, sim_time, tick_count)
 
                 # 推进仿真
                 self._world.tick()
                 # 推进天气渐变过渡（文档 §3.4.1：每 tick 推进一步）
                 self._weather_manager.update_transition()
                 tick_count += 1
+                # V3.11.0：刷新时钟缓存并广播 (sim_time, step_id)（ROS /clock 等出口）
+                self._sim_time = tick_count * delta_seconds
+                self._step_id = tick_count
+                if self._clock_hook is not None:
+                    try:
+                        self._clock_hook(self._sim_time, tick_count)
+                    except Exception as exc:  # noqa: BLE001  时钟出口失败不阻断仿真
+                        logger.debug(f"clock_hook failed: {exc}")
 
                 # 无条件更新自车状态缓存（供 executor 线程安全读取，不依赖 sample_sink / producer）
                 self._get_ego_state(delta_seconds)
@@ -793,7 +864,11 @@ class SceneRunnerService:
                 # 评估/回传采样钩子（VIL 轨迹、指标计算用）
                 if self._sample_sink is not None:
                     try:
-                        self._sample_sink(dict(self._ego_state_cache), tick_count * delta_seconds)
+                        sample = dict(self._ego_state_cache)
+                        # V3.11.0：样本打标仿真时钟，评估按 sim_time 排序去重
+                        sample["sim_time"] = self._sim_time
+                        sample["step_id"] = tick_count
+                        self._sample_sink(sample, tick_count * delta_seconds)
                     except Exception as exc:  # noqa: BLE001  采样失败不阻断仿真
                         logger.debug(f"sample_sink failed: {exc}")
 

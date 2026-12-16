@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Optional
 
 from hunter_sim.common.models import EvalGrade
 from hunter_sim.common.utils import get_logger
@@ -32,6 +33,13 @@ DEFAULT_FRAME_DT_S = 0.02
 #: V3.8.8：欠速侧偏差评估的起步窗口排除时长（秒）：场景开始前 N 秒为加速/起步
 #: 阶段，不计入平均速度，避免正常起步被误判欠速；无 ramp 后采样时跳过欠速检查。
 _EVAL_SPEED_RAMPUP_S = 5.0
+
+#: V3.11.0：TTC 近失（near_miss）样本级阈值（秒）：未碰撞但 TTC 低于该值
+#: 的采样计入 near_miss_count（与下行约束 stop 阈值 1.5s 区分：近失更严）。
+NEAR_MISS_TTC_S = 1.0
+
+#: V3.11.0：执行器饱和判定阈值（油门/制动/转向绝对值达到该值计一次饱和）。
+_ACTUATOR_SATURATION_THRESHOLD = 0.95
 
 #: V3.8.9：平台未下发 ``max_speed_deviation`` 判据时的「停驶/楔死」兜底阈值系数。
 #: 仅当自车全程最高速 **与** 起步窗口后均值同时 < 期望速度 × 该系数，才判定自车
@@ -57,6 +65,22 @@ def determine_grade(pass_rate: float, collision_rate: float) -> EvalGrade:
         if pass_rate >= min_pass and collision_rate <= max_coll:
             return grade
     return EvalGrade.D
+
+
+def _finite_float(value: Any) -> Optional[float]:
+    """安全转有限浮点（None/非法/inf/nan 返回 None，V3.11.0 采样清洗用）。"""
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
+def _rms(values: list[float]) -> float:
+    """均方根（空列表返回 0.0）。"""
+    if not values:
+        return 0.0
+    return math.sqrt(sum(v * v for v in values) / len(values))
 
 
 @dataclass
@@ -170,6 +194,121 @@ class ComfortMetrics:
 
 
 @dataclass
+class SafetyRuleMetrics:
+    """安全规则指标（V3.11.0 评估拆分：规则符合性视角）。
+
+    与 :class:`SafetyMetrics`（文档 §9.2 目标值）互补：本组聚焦 TTC/THW
+    车头时距与规则违规计数，``truth_source`` 显式标注真值来源。
+
+    Attributes:
+        min_ttc_s: 最小碰撞时间（秒，无采样为 inf）。
+        min_thw_s: 最小车头时距（秒，无采样为 inf）。
+        collision_count: 碰撞次数。
+        near_miss_count: 近失次数（TTC < NEAR_MISS_TTC_S 的采样数）。
+        lane_invasion_count: 车道偏离次数。
+        red_light_count: 闯红灯次数。
+        truth_source: 真值来源（仿真地面真值）。
+    """
+
+    min_ttc_s: float = float("inf")
+    min_thw_s: float = float("inf")
+    collision_count: int = 0
+    near_miss_count: int = 0
+    lane_invasion_count: int = 0
+    red_light_count: int = 0
+    truth_source: str = "sim_ground_truth"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "min_ttc_s": self.min_ttc_s if math.isfinite(self.min_ttc_s) else None,
+            "min_thw_s": self.min_thw_s if math.isfinite(self.min_thw_s) else None,
+            "collision_count": self.collision_count,
+            "near_miss_count": self.near_miss_count,
+            "lane_invasion_count": self.lane_invasion_count,
+            "red_light_count": self.red_light_count,
+            "truth_source": self.truth_source,
+        }
+
+
+@dataclass
+class TrackingControlMetrics:
+    """跟踪控制指标（V3.11.0：以场景参考轨迹/期望速度为真值）。
+
+    Attributes:
+        lateral_error_rms_m: 横向跟踪误差 RMS（米，相对车道中心线）。
+        lateral_error_max_m: 横向跟踪误差最大值（米）。
+        longitudinal_speed_error_rms_ms: 纵向速度跟踪误差 RMS（m/s）。
+        longitudinal_speed_error_max_ms: 纵向速度跟踪误差最大值（m/s）。
+        avg_jerk_ms3: 平均加加速度（m/s³，由采样加速度差分）。
+        max_jerk_ms3: 最大加加速度（m/s³）。
+        actuator_saturation_ratio: 执行器饱和占比（0~1）。
+        sample_count: 跟踪采样总数。
+        lateral_sample_count: 含横向参考的采样数（0 时横向误差不可用）。
+        truth_source: 真值来源（仿真地面真值）。
+    """
+
+    lateral_error_rms_m: float = 0.0
+    lateral_error_max_m: float = 0.0
+    longitudinal_speed_error_rms_ms: float = 0.0
+    longitudinal_speed_error_max_ms: float = 0.0
+    avg_jerk_ms3: float = 0.0
+    max_jerk_ms3: float = 0.0
+    actuator_saturation_ratio: float = 0.0
+    sample_count: int = 0
+    lateral_sample_count: int = 0
+    truth_source: str = "sim_ground_truth"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lateral_error_rms_m": round(self.lateral_error_rms_m, 3),
+            "lateral_error_max_m": round(self.lateral_error_max_m, 3),
+            "longitudinal_speed_error_rms_ms": round(self.longitudinal_speed_error_rms_ms, 3),
+            "longitudinal_speed_error_max_ms": round(self.longitudinal_speed_error_max_ms, 3),
+            "avg_jerk_ms3": round(self.avg_jerk_ms3, 3),
+            "max_jerk_ms3": round(self.max_jerk_ms3, 3),
+            "actuator_saturation_ratio": round(self.actuator_saturation_ratio, 3),
+            "sample_count": self.sample_count,
+            "lateral_sample_count": self.lateral_sample_count,
+            "truth_source": self.truth_source,
+        }
+
+
+@dataclass
+class VILConsistencyMetrics:
+    """虚实一致性指标（V3.11.0：孪生体 vs 实车，按 sim_time 插值对齐）。
+
+    Attributes:
+        pose_error_rms_m: 位姿偏差 RMS（米）。
+        pose_error_max_m: 位姿偏差最大值（米）。
+        speed_error_rms_ms: 速度偏差 RMS（m/s）。
+        speed_error_max_ms: 速度偏差最大值（m/s）。
+        aligned_samples: 成功对齐的采样数（超出 ego 采样窗口的外推帧不计）。
+        constraint_timing_deviation_ms: 约束触发时机偏差（毫秒；需车端回传
+            约束激活的 sim_ts 后才可度量，当前契约未提供时为 None）。
+        truth_source: 真值来源（实车定位）。
+    """
+
+    pose_error_rms_m: float = 0.0
+    pose_error_max_m: float = 0.0
+    speed_error_rms_ms: float = 0.0
+    speed_error_max_ms: float = 0.0
+    aligned_samples: int = 0
+    constraint_timing_deviation_ms: Optional[float] = None
+    truth_source: str = "vehicle_localization"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pose_error_rms_m": round(self.pose_error_rms_m, 3),
+            "pose_error_max_m": round(self.pose_error_max_m, 3),
+            "speed_error_rms_ms": round(self.speed_error_rms_ms, 3),
+            "speed_error_max_ms": round(self.speed_error_max_ms, 3),
+            "aligned_samples": self.aligned_samples,
+            "constraint_timing_deviation_ms": self.constraint_timing_deviation_ms,
+            "truth_source": self.truth_source,
+        }
+
+
+@dataclass
 class SceneEvaluationResult:
     """单场景完整评估结果。
 
@@ -184,6 +323,9 @@ class SceneEvaluationResult:
         events: 事件列表。
         takeover: 是否发生人工接管（文档 §9.2.4 接管率统计）。
         success_criteria: 成功准则明细（文档 §9.4）。
+        safety_rules: 安全规则指标（V3.11.0，总是计算）。
+        tracking_control: 跟踪控制指标（V3.11.0，无跟踪采样时 None）。
+        vil_consistency: 虚实一致性指标（V3.11.0，非 VIL/无孪生帧时 None）。
     """
 
     scene_id: str
@@ -198,9 +340,12 @@ class SceneEvaluationResult:
     events: list[dict[str, Any]] = field(default_factory=list)
     takeover: bool = False
     success_criteria: dict[str, Any] = field(default_factory=dict)
+    safety_rules: Optional[SafetyRuleMetrics] = None
+    tracking_control: Optional[TrackingControlMetrics] = None
+    vil_consistency: Optional[VILConsistencyMetrics] = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "scene_id": self.scene_id,
             "grade": self.grade.value,
             "passed": self.passed,
@@ -212,6 +357,14 @@ class SceneEvaluationResult:
             "comfort": self.comfort.to_dict(),
             "events": self.events,
         }
+        # V3.11.0 三组拆分指标（无数据时不写入，旧版报告格式兼容）
+        if self.safety_rules is not None:
+            payload["safety_rules"] = self.safety_rules.to_dict()
+        if self.tracking_control is not None:
+            payload["tracking_control"] = self.tracking_control.to_dict()
+        if self.vil_consistency is not None:
+            payload["vil_consistency"] = self.vil_consistency.to_dict()
+        return payload
 
 
 class EvaluationEngine:
@@ -236,6 +389,12 @@ class EvaluationEngine:
         max_speed_deviation_ms: float | None = None,
         desired_speed_ms: float | None = None,
         edge_control_frames: int | None = None,
+        thw_samples: list[float] | None = None,
+        tracking_samples: list[dict[str, Any]] | None = None,
+        twin_samples: list[dict[str, Any]] | None = None,
+        min_thw_s: float | None = None,
+        max_tracking_error_m: float | None = None,
+        max_twin_pose_error_m: float | None = None,
     ) -> SceneEvaluationResult:
         """计算单场景的完整评估结果。
 
@@ -263,6 +422,15 @@ class EvaluationEngine:
                 表示非 SIL_EDGE（不参与裁决）；``0`` 表示车端全栈整场未回传
                 ``/cmd_vel``（自车被看门狗刹停），评估结论不可用，直接判 fail——
                 避免「车端根本没接入却 passed=True」的假通过。
+            thw_samples: THW 采样值列表（V3.11.0，与 TTC 同源导出）。
+            tracking_samples: 跟踪采样（V3.11.0，含 lateral_error_m/
+                speed_error_ms/throttle/brake/steer/acceleration_ms2/sim_time）。
+            twin_samples: 孪生体位姿采样（V3.11.0，含 sim_time/x/y/speed_ms，
+                地图坐标系；与 ego 采样按 sim_time 线性插值对齐）。
+            min_thw_s: 平台成功判据的最小车头时距阈值（秒，V3.11.0）；
+                None 表示不下发该判据。
+            max_tracking_error_m: 平台成功判据的横向跟踪误差上限（米，V3.11.0）。
+            max_twin_pose_error_m: 平台成功判据的孪生位姿偏差上限（米，V3.11.0）。
 
         Returns:
             SceneEvaluationResult。
@@ -275,6 +443,21 @@ class EvaluationEngine:
 
         # 舒适性指标
         comfort = self._compute_comfort(vehicle_states)
+
+        # V3.11.0 评估拆分：安全规则 / 跟踪控制 / 虚实一致性三组指标
+        safety_rules = self._compute_safety_rules(
+            collision_events, events, ttc_samples, thw_samples or []
+        )
+        tracking = (
+            self._compute_tracking_control(tracking_samples)
+            if tracking_samples
+            else None
+        )
+        consistency = (
+            self._compute_vil_consistency(twin_samples, vehicle_states)
+            if twin_samples
+            else None
+        )
 
         # 成功准则（文档 §9.4 success_criteria）
         overspeed_deviation = max(0.0, efficiency.max_speed_ms - speed_limit_ms)
@@ -309,6 +492,36 @@ class EvaluationEngine:
             speed_deviation_ok = False
         # V3.9.1：SIL_EDGE 下控制帧为 0 = 车端全栈整场未参与，评估结论无意义。
         edge_control_ok = edge_control_frames is None or edge_control_frames > 0
+        # V3.11.0：新增可选判据（min_thw_s/max_tracking_error_m/max_twin_pose_error_m）；
+        # 未下发或无对应采样时放行（空采样≠违规，与 V3.8.4 同口径）。
+        min_thw_observed = (
+            safety_rules.min_thw_s if math.isfinite(safety_rules.min_thw_s) else None
+        )
+        min_thw_ok = (
+            min_thw_s is None
+            or min_thw_observed is None
+            or min_thw_observed >= min_thw_s
+        )
+        tracking_error_observed = (
+            tracking.lateral_error_max_m
+            if tracking is not None and tracking.lateral_sample_count > 0
+            else None
+        )
+        tracking_ok = (
+            max_tracking_error_m is None
+            or tracking_error_observed is None
+            or tracking_error_observed <= max_tracking_error_m
+        )
+        twin_error_observed = (
+            consistency.pose_error_max_m
+            if consistency is not None and consistency.aligned_samples > 0
+            else None
+        )
+        twin_ok = (
+            max_twin_pose_error_m is None
+            or twin_error_observed is None
+            or twin_error_observed <= max_twin_pose_error_m
+        )
         success_criteria = {
             "no_collision": safety.collision_count == 0,
             "max_speed_deviation": round(max_speed_deviation, 3),
@@ -328,6 +541,16 @@ class EvaluationEngine:
             # V3.9.1：SIL_EDGE 控制链路参与度（None=非边缘链路，不参与裁决）
             "edge_control_frames": edge_control_frames,
             "edge_control_ok": edge_control_ok,
+            # V3.11.0：三组拆分指标对应的可选判据（观测量/阈值/逐项达标）
+            "min_thw_s": min_thw_observed,
+            "min_thw_required": min_thw_s,
+            "min_thw_ok": min_thw_ok,
+            "max_tracking_error_m": tracking_error_observed,
+            "max_tracking_error_limit": max_tracking_error_m,
+            "max_tracking_error_ok": tracking_ok,
+            "max_twin_pose_error_m": twin_error_observed,
+            "max_twin_pose_error_limit": max_twin_pose_error_m,
+            "max_twin_pose_error_ok": twin_ok,
         }
 
         # 任务指标：基于成功准则判定通过/失败（文档 §9.3 步骤 5）
@@ -340,6 +563,9 @@ class EvaluationEngine:
             and min_distance_ok
             and speed_deviation_ok
             and edge_control_ok
+            and min_thw_ok
+            and tracking_ok
+            and twin_ok
         )
 
         # 等级判定（单场景用 pass/fail，批量用 pass_rate）
@@ -355,6 +581,9 @@ class EvaluationEngine:
             events=events,
             takeover=takeover,
             success_criteria=success_criteria,
+            safety_rules=safety_rules,
+            tracking_control=tracking,
+            vil_consistency=consistency,
         )
 
     @staticmethod
@@ -404,6 +633,20 @@ class EvaluationEngine:
                 },
                 success_criteria_result=result.success_criteria,
                 takeover_required=result.takeover,
+                # V3.11.0 三组拆分指标（无数据时不写入，旧版平台兼容）
+                safety_rules=(
+                    result.safety_rules.to_dict() if result.safety_rules is not None else None
+                ),
+                tracking_control=(
+                    result.tracking_control.to_dict()
+                    if result.tracking_control is not None
+                    else None
+                ),
+                vil_consistency=(
+                    result.vil_consistency.to_dict()
+                    if result.vil_consistency is not None
+                    else None
+                ),
             )
             sim_data_producer.publish_metrics(metrics_msg)
 
@@ -470,6 +713,162 @@ class EvaluationEngine:
             lane_invasion_count=lane_inv,
             red_light_count=red_light,
         )
+
+    @staticmethod
+    def _compute_safety_rules(
+        collisions: list[dict[str, Any]],
+        events: list[dict[str, Any]],
+        ttc_samples: list[float],
+        thw_samples: list[float],
+    ) -> SafetyRuleMetrics:
+        """安全规则指标（V3.11.0：TTC/THW 同源采样 + 违规计数）。"""
+        finite_ttc = [v for v in (_finite_float(s) for s in ttc_samples) if v is not None]
+        finite_thw = [v for v in (_finite_float(s) for s in thw_samples) if v is not None]
+        return SafetyRuleMetrics(
+            min_ttc_s=min(finite_ttc) if finite_ttc else float("inf"),
+            min_thw_s=min(finite_thw) if finite_thw else float("inf"),
+            collision_count=len(collisions),
+            near_miss_count=sum(1 for v in finite_ttc if v < NEAR_MISS_TTC_S),
+            lane_invasion_count=sum(
+                1 for e in events if e.get("event_type") == "lane_invasion"
+            ),
+            red_light_count=sum(1 for e in events if e.get("event_type") == "red_light"),
+        )
+
+    @staticmethod
+    def _compute_tracking_control(
+        samples: list[dict[str, Any]],
+    ) -> TrackingControlMetrics:
+        """跟踪控制指标（V3.11.0：参考轨迹/期望速度为真值）。
+
+        横向误差取采样 ``lateral_error_m``（自车到车道中心线距离）；纵向
+        以速度误差 ``speed_error_ms`` 表达；jerk 由相邻采样加速度差分；
+        饱和占比 = 油门/制动/转向达到阈值的采样比例。缺失字段跳过不计。
+        """
+        lateral: list[float] = []
+        speed_err: list[float] = []
+        jerks: list[float] = []
+        saturated = 0
+        prev_accel: Optional[float] = None
+        prev_t: Optional[float] = None
+        for sample in samples:
+            lat = _finite_float(sample.get("lateral_error_m"))
+            if lat is not None:
+                lateral.append(abs(lat))
+            err = _finite_float(sample.get("speed_error_ms"))
+            if err is not None:
+                speed_err.append(abs(err))
+            throttle = _finite_float(sample.get("throttle")) or 0.0
+            brake = _finite_float(sample.get("brake")) or 0.0
+            steer = _finite_float(sample.get("steer")) or 0.0
+            if (
+                throttle >= _ACTUATOR_SATURATION_THRESHOLD
+                or brake >= _ACTUATOR_SATURATION_THRESHOLD
+                or abs(steer) >= _ACTUATOR_SATURATION_THRESHOLD
+            ):
+                saturated += 1
+            accel = _finite_float(sample.get("acceleration_ms2"))
+            t = _finite_float(sample.get("sim_time"))
+            if accel is not None and t is not None:
+                if prev_accel is not None and prev_t is not None:
+                    dt = t - prev_t
+                    if 0.0 < dt < 1.0:
+                        jerks.append(abs(accel - prev_accel) / dt)
+                prev_accel, prev_t = accel, t
+        count = len(samples)
+        return TrackingControlMetrics(
+            lateral_error_rms_m=_rms(lateral),
+            lateral_error_max_m=max(lateral) if lateral else 0.0,
+            longitudinal_speed_error_rms_ms=_rms(speed_err),
+            longitudinal_speed_error_max_ms=max(speed_err) if speed_err else 0.0,
+            avg_jerk_ms3=sum(jerks) / len(jerks) if jerks else 0.0,
+            max_jerk_ms3=max(jerks) if jerks else 0.0,
+            actuator_saturation_ratio=saturated / count if count else 0.0,
+            sample_count=count,
+            lateral_sample_count=len(lateral),
+        )
+
+    @classmethod
+    def _compute_vil_consistency(
+        cls,
+        twin_samples: list[dict[str, Any]],
+        vehicle_states: list[dict[str, Any]],
+    ) -> VILConsistencyMetrics:
+        """虚实一致性（V3.11.0：vil_state 原始帧 vs CARLA ego 按 sim_time 插值）。
+
+        孪生帧超出 ego 采样时间窗口时不做外推（避免把对齐缺口当成偏差）；
+        ego 帧缺 x/y 时不参与对齐。两侧均无有效采样时返回零值指标。
+        """
+        ego: list[tuple[float, dict[str, Any]]] = []
+        for state in vehicle_states:
+            t = _finite_float(state.get("sim_time", state.get("time_stamp")))
+            if t is None or "x" not in state or "y" not in state:
+                continue
+            ego.append((t, state))
+        ego.sort(key=lambda item: item[0])
+        times = [t for t, _ in ego]
+        states = [s for _, s in ego]
+        pose_errors: list[float] = []
+        speed_errors: list[float] = []
+        for twin in twin_samples:
+            t = _finite_float(twin.get("sim_time"))
+            tx = _finite_float(twin.get("x"))
+            ty = _finite_float(twin.get("y"))
+            if t is None or tx is None or ty is None:
+                continue
+            interp = cls._interpolate_ego(times, states, t)
+            if interp is None:
+                continue
+            ex, ey, espeed = interp
+            pose_errors.append(math.hypot(tx - ex, ty - ey))
+            tspeed = _finite_float(twin.get("speed_ms"))
+            if tspeed is not None and espeed is not None:
+                speed_errors.append(abs(tspeed - espeed))
+        return VILConsistencyMetrics(
+            pose_error_rms_m=_rms(pose_errors),
+            pose_error_max_m=max(pose_errors) if pose_errors else 0.0,
+            speed_error_rms_ms=_rms(speed_errors),
+            speed_error_max_ms=max(speed_errors) if speed_errors else 0.0,
+            aligned_samples=len(pose_errors),
+        )
+
+    @staticmethod
+    def _interpolate_ego(
+        times: list[float], states: list[dict[str, Any]], t: float
+    ) -> Optional[tuple[float, float, Optional[float]]]:
+        """在 ego 采样序列上按 sim_time 线性插值 (x, y, speed)。
+
+        t 落在采样窗口外（含端点外）返回 None；恰好命中采样点时直接取值。
+        """
+        if not times or t < times[0] or t > times[-1]:
+            return None
+        idx = bisect.bisect_left(times, t)
+        if idx < len(times) and times[idx] == t:
+            frame = states[idx]
+            return (
+                float(frame.get("x", 0.0)),
+                float(frame.get("y", 0.0)),
+                _finite_float(frame.get("vehicle_speed")),
+            )
+        lo, hi = states[idx - 1], states[idx]
+        span = times[idx] - times[idx - 1]
+        ratio = (t - times[idx - 1]) / span if span > 0.0 else 0.0
+        x = float(lo.get("x", 0.0)) + ratio * (
+            float(hi.get("x", 0.0)) - float(lo.get("x", 0.0))
+        )
+        y = float(lo.get("y", 0.0)) + ratio * (
+            float(hi.get("y", 0.0)) - float(lo.get("y", 0.0))
+        )
+        speed_lo = _finite_float(lo.get("vehicle_speed"))
+        speed_hi = _finite_float(hi.get("vehicle_speed"))
+        speed: Optional[float]
+        if speed_lo is None:
+            speed = speed_hi
+        elif speed_hi is None:
+            speed = speed_lo
+        else:
+            speed = speed_lo + ratio * (speed_hi - speed_lo)
+        return x, y, speed
 
     @staticmethod
     def _post_ramp_avg_speed(

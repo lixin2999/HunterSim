@@ -110,9 +110,10 @@ class AdapterService:
     def create(self, request: CreateInstanceRequest) -> InstanceRecord:
         """创建实例并立即入队（幂等）。
 
-        幂等键：
+        幂等键（V3.11.0）：
         - 平台 ``sim_id`` 相同 → 返回已有实例（避免同一 Topic 出现两个世界）；
-        - 同一 ``scene_id`` 已有进行中实例 → 返回已有实例（单世界场景语义）。
+        - 同一 ``scene_id`` + 同 ``case_key`` + 同配置的进行中实例 → 合并返回；
+        - 同场景不同 run/case_key 或不同配置 → 新建实例，允许在不同引擎端点并行。
         """
         sim_id = request.resolved_sim_id
         if sim_id:
@@ -126,22 +127,30 @@ class AdapterService:
         else:
             sim_id = f"sim-{uuid.uuid4().hex}"
 
-        existing_scene = self._store.find_active_by_scene(request.scene_id)
-        if existing_scene is not None:
-            logger.warning(
-                "Adapter create idempotent by scene_id: scene_id=%s, instance=%s, "
-                "platform_sim_id=%s, adapter_sim_id=%s",
-                request.scene_id,
-                existing_scene.instance_id,
-                sim_id,
-                existing_scene.sim_id,
-            )
-            return existing_scene
-
         scene_config = dict(request.scene_config or {})
         quality = (request.quality or "").strip()
         if quality:
             scene_config[_QUALITY_KEY] = quality
+        case_key = (request.case_key or "").strip()
+
+        # 同 scene_id 同 case_key 同配置才合并；suite run 的不同用例显式带
+        # case_key 区分，各自独立实例并行（旧单世界幂等不再误伤批量执行）
+        for candidate in self._store.list_by_scene(request.scene_id):
+            if candidate.status not in ACTIVE_STATUSES:
+                continue
+            if candidate.case_key != case_key:
+                continue
+            if not _same_scene_config(candidate.scene_config, scene_config):
+                continue
+            logger.info(
+                "Adapter create coalesced by scene_id+case_key+config: scene_id=%s, "
+                "case_key=%s, instance=%s, platform_sim_id=%s",
+                request.scene_id,
+                case_key,
+                candidate.instance_id,
+                sim_id,
+            )
+            return candidate
 
         record = InstanceRecord(
             instance_id=f"inst-{uuid.uuid4().hex}",
@@ -156,6 +165,11 @@ class AdapterService:
             actors_count=_actors_of(scene_config),
             created_at=time.time(),
             updated_at=time.time(),
+            # V3.11.0：批量执行/确定性/标定契约透传（存量请求缺省兼容）
+            run_id=(request.run_id or "").strip(),
+            seed=request.seed,
+            calib_version=(request.calib_version or "").strip(),
+            case_key=(request.case_key or "").strip(),
         )
         self._store.insert(record)
         INSTANCE_LIFECYCLE_TOTAL.labels(event="created").inc()

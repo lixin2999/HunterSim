@@ -68,6 +68,8 @@ class VILSyncStats:
         avg_latency_ms: 平均同步延迟（毫秒）。
         current_fps: 当前 tick 频率（Hz）。
         health_status: 最新数据健康状态。
+        wall_sim_skew_ms: 墙钟与仿真时钟映射的偏置（毫秒，V3.11.0 仅诊断，
+            不参与对齐；None 表示尚未建立仿真时钟锚定）。
     """
 
     total_ticks: int = 0
@@ -76,6 +78,7 @@ class VILSyncStats:
     avg_latency_ms: float = 0.0
     current_fps: float = 0.0
     health_status: DataHealthStatus = DataHealthStatus.OK
+    wall_sim_skew_ms: Optional[float] = None
 
 
 class VILSyncService:
@@ -150,6 +153,9 @@ class VILSyncService:
         self._last_timeout_log: float = 0.0
         # 断流减速步长计算（外部 tick 调用 apply_once 时使用）
         self._last_step_time: float = 0.0
+        # V3.11.0：sim_time → 帧时钟域的首帧锚定偏置（latest.timestamp - sim_time）
+        self._sim_anchor: Optional[float] = None
+        self._wall_sim_skew_ms: Optional[float] = None
         logger.info("VILSyncService initialized")
 
     @property
@@ -167,6 +173,7 @@ class VILSyncService:
                 ),
                 current_fps=self._estimate_fps(),
                 health_status=self._health.current_status,
+                wall_sim_skew_ms=self._wall_sim_skew_ms,
             )
 
     def start_sync_loop(self) -> None:
@@ -255,7 +262,7 @@ class VILSyncService:
                 module="vil_mapper",
             )
 
-    def apply_once(self) -> str:
+    def apply_once(self, sim_time: Optional[float] = None) -> str:
         """在外部 tick 循环中应用一次实车位姿（**不**调用 ``world.tick()``）。
 
         适配器把本方法挂到 ``SceneRunnerService`` 的每 tick 钩子上，避免出现
@@ -264,6 +271,9 @@ class VILSyncService:
         V3.0.0：取帧改为 ``FrameAligner.next()``，同一 10Hz 栅格内的后续 tick
         返回 ``"skipped"``（不重复写位姿，实现降采样）；只有栅格推进的 tick
         才真正改车辆状态。
+
+        V3.11.0：``sim_time`` 非空时对齐基准从墙钟切换为仿真时钟（首帧锚定
+        到帧时钟域），墙钟仅留偏置诊断；缺省保持存量墙钟行为。
 
         数据中断（超过 ``max_data_latency_ms``）或尚无首帧时执行减速/停车，
         不保持最后一帧位姿（方案要求"减速/停车"而非"冻结"）。
@@ -286,7 +296,7 @@ class VILSyncService:
             return "interrupted"
 
         # 2. 栅格对齐（10Hz 降采样 + 插值/外推）
-        aligned: Optional[AlignedFrame] = self._aligner.next(time.time())
+        aligned: Optional[AlignedFrame] = self._next_aligned(sim_time)
         if aligned is None:
             if self._buffer.is_empty:
                 self._decelerate()
@@ -337,6 +347,33 @@ class VILSyncService:
             if len(self._latency_samples) > 100:
                 self._latency_samples.pop(0)
         return "applied"
+
+    def _next_aligned(self, sim_time: Optional[float]) -> Optional[AlignedFrame]:
+        """栅格对齐取帧（V3.11.0 仿真时钟基准，墙钟回退兼容）。
+
+        ``sim_time`` 非空且缓冲区有帧时：首帧锚定偏置
+        ``anchor = latest.timestamp - sim_time``，此后用 ``sim_time + anchor``
+        映射到帧时钟域推进栅格（``compensate_clock=False`` 避免与
+        clock_offset_auto 双重补偿）；墙钟与该映射的差值仅作偏置诊断。
+        尚无首帧/无 sim_time 时保持存量墙钟路径。
+        """
+        if sim_time is None:
+            return self._aligner.next(time.time())
+        frames = self._buffer.get_last_n(1)
+        if not frames or frames[-1].timestamp <= 0:
+            return self._aligner.next(time.time())
+        if self._sim_anchor is None:
+            self._sim_anchor = frames[-1].timestamp - sim_time
+            logger.info(
+                "VIL alignment anchored to sim clock: anchor=%.3fs (frame_ts=%.3f, sim_time=%.3f)",
+                self._sim_anchor,
+                frames[-1].timestamp,
+                sim_time,
+            )
+        mapped = sim_time + self._sim_anchor
+        # 墙钟偏置诊断：不参与对齐，供排障看实车时钟与仿真时钟的漂移
+        self._wall_sim_skew_ms = (time.time() - mapped) * 1000.0
+        return self._aligner.next(mapped, compensate_clock=False)
 
     def _apply_steering(self, state: VehicleState) -> None:
         """同步实车方向盘角度到虚拟车前轮转角（设计文档 §4.4.1）。

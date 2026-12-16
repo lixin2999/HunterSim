@@ -93,7 +93,7 @@ def _make_map_manager_resolver(settings: HunterSimSettings) -> MapManagerResolve
 
 
 def build_execution_plane(settings: HunterSimSettings) -> ExecutionPlane:
-    """构造适配器专用执行平面（单世界串行，每次装配新建 CARLA 连接）。"""
+    """构造适配器专用执行平面（V3.11.0：多端点并行，每次装配新建 CARLA 连接）。"""
     endpoints = parse_engine_endpoints(
         settings.execution.engine_endpoints,
         settings.carla,

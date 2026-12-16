@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Optional
 
 import pytest
 
@@ -31,7 +31,7 @@ class _FakeSyncService:
         self.calls = 0
         self.outcome: Any = "applied"
 
-    def apply_once(self) -> str:
+    def apply_once(self, sim_time: Optional[float] = None) -> str:
         self.calls += 1
         if isinstance(self.outcome, Exception):
             raise self.outcome

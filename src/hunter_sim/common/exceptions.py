@@ -146,6 +146,29 @@ class SimTimeoutError(HunterSimError):
         )
 
 
+class CalibrationMismatchError(HunterSimError):
+    """标定版本不一致（V3.11.0）：平台下发 calib_version 与会话标定版本冲突。
+
+    实例必须直接 FAILED（``calibration_mismatch``），绝不静默执行。
+
+    Args:
+        expected: 平台下发的标定版本。
+        actual: 会话标定参数的版本。
+        session: 会话标识（sim_id 等上下文）。
+    """
+
+    def __init__(self, expected: str, actual: str, session: str = "") -> None:
+        self.expected = expected
+        self.actual = actual
+        self.session = session
+        context = f" ({session})" if session else ""
+        super().__init__(
+            "vil_mapper",
+            "calibration_check",
+            f"calib_version mismatch{context}: platform={expected!r} session={actual!r}",
+        )
+
+
 class InstanceStateError(HunterSimError):
     """仿真实例状态机非法转换。"""
 

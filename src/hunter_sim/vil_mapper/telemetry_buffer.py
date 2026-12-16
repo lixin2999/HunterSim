@@ -68,6 +68,7 @@ class TelemetryFrame:
         calibration: 方案 §5.3 calibration 段（odom↔map 对齐，可选）。
         source_seq: 方案 §5.3 source_seq（实车帧序号，0 表示未提供）。
         forwarded_at: 方案 §5.3 forwarded_at（平台转发时刻，None 表示未提供）。
+        safety: V1.29.0 实车 safety_guard 状态回灌段（可选；旧版车端未上报为 None）。
     """
 
     vehicle_id: str
@@ -80,6 +81,7 @@ class TelemetryFrame:
     calibration: Optional[dict[str, Any]] = None
     source_seq: int = 0
     forwarded_at: Optional[float] = None
+    safety: Optional[dict[str, Any]] = None
 
     @property
     def latency_ms(self) -> float:

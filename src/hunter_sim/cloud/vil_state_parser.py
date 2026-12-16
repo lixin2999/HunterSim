@@ -167,6 +167,8 @@ def _calibration_of(inner: dict[str, Any]) -> Optional[dict[str, Any]]:
         return None
     return {
         "calibration_id": str(raw.get("calibration_id", "")),
+        # V1.29.0：标定版本标识（三端启动前一致性校验依据；空串 = 未启用）
+        "calib_version": str(raw.get("calib_version", "")),
         "map_x": _as_float(raw.get("map_x")),
         "map_y": _as_float(raw.get("map_y")),
         "map_heading": _as_float(raw.get("map_heading")),
@@ -174,6 +176,26 @@ def _calibration_of(inner: dict[str, Any]) -> Optional[dict[str, Any]]:
         "odom_y": _as_float(raw.get("odom_y")),
         "odom_heading": _as_float(raw.get("odom_heading")),
     }
+
+
+def _safety_of(inner: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """提取 V1.29.0 ``safety`` 段（实车 safety_guard 状态回灌）。
+
+    缺失或非 dict 返回 None（旧版车端未上报）；字段按契约
+    ``carla_vil_state.schema.json`` 归一化，多余键不穿透。
+    """
+    raw = inner.get("safety")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    safety: dict[str, Any] = {}
+    if "state" in raw:
+        safety["state"] = str(raw["state"])[:32]
+    for key in ("virtual_constraint_active", "estop", "intervention"):
+        if key in raw:
+            safety[key] = _as_bool(raw[key])
+    if raw.get("source_timestamp") is not None:
+        safety["source_timestamp"] = _as_float(raw["source_timestamp"])
+    return safety or None
 
 
 def parse_vil_state(
@@ -352,6 +374,7 @@ def parse_vil_state(
         perception=perception,
         control_cmd=control_cmd,
         calibration=_calibration_of(inner),
+        safety=_safety_of(inner),
         source_seq=source_seq,
         forwarded_at=(
             _as_float(inner.get("forwarded_at"), 0.0)

@@ -163,18 +163,25 @@ class FrameAligner:
             self._last_offset_sample = None
         logger.info("FrameAligner reset")
 
-    def next(self, now: float) -> Optional[AlignedFrame]:
+    def next(self, now: float, compensate_clock: bool = True) -> Optional[AlignedFrame]:
         """推进到当前栅格，返回对齐帧（同一栅格内返回 ``None``）。
 
         Args:
-            now: 当前时刻（Unix 秒）。开启 ``clock_offset_auto`` 时由对齐器
-                自动换算到 ``TelemetryFrame.timestamp`` 的时钟域。
+            now: 当前时刻（Unix 秒或已映射到帧时钟域的仿真时钟）。开启
+                ``clock_offset_auto`` 时由对齐器自动换算到
+                ``TelemetryFrame.timestamp`` 的时钟域。
+            compensate_clock: V3.11.0 开关；调用方已自行完成时钟域映射
+                （如 sim_time 首帧锚定）时置 False，避免双重补偿。
 
         Returns:
             对齐帧；本 tick 无需推进或缓冲区为空时返回 ``None``。
         """
         frames = self._buffer.get_last_n(self._buffer.max_frames)
-        clock_now = self._compensate_clock(now, frames) if self._clock_offset_auto else now
+        clock_now = (
+            self._compensate_clock(now, frames)
+            if self._clock_offset_auto and compensate_clock
+            else now
+        )
         with self._lock:
             # 时钟回退保护：进程时钟被外部校正时不冻结栅格，直接重开一轮
             if self._last_now is not None and clock_now < self._last_now - 1.0:

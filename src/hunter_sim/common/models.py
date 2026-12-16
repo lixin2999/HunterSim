@@ -396,6 +396,20 @@ class VILSettings(BaseSettings):
             "（保持既有对齐行为，仅记录 skew）"
         ),
     )
+    # ── V3.11.0：VIL 下行虚拟约束（默认关闭，平台显式开启） ──
+    constraint_enabled: bool = Field(
+        False,
+        description=(
+            "VIL 下行虚拟约束发布开关：开启后按场景 TTC/THW/冲突区生成约束"
+            "发 carla.{sim_id}.vil_constraint（只产生约束不产生指令）；默认关"
+        ),
+    )
+    constraint_hz: float = Field(
+        10.0, gt=0.0, le=50.0, description="虚拟约束发布频率上限（Hz，latest-wins）"
+    )
+    constraint_ttl_ms: int = Field(
+        1000, ge=100, le=10000, description="约束有效期（毫秒）；车端超时未续发即失效（fail-open）"
+    )
 
 
 class EdgeLinkSettings(BaseSettings):
@@ -452,6 +466,16 @@ class EdgeLinkSettings(BaseSettings):
         ge=50,
         le=5000,
         description="控制帧断流看门狗（毫秒）：超时零速刹停保持，对齐车端 safety_guard",
+    )
+    sim_lag_timeout_ms: int = Field(
+        1000,
+        ge=0,
+        le=60000,
+        description=(
+            "仿真时钟滞后看门狗（毫秒，V3.11.0）：控制帧 sim_ts 落后当前 sim_time "
+            "超过该值即判 stale（车端卡死但墙钟心跳仍在时的兜底）；0 关闭，"
+            "旧版车端不带 sim_ts 时自动跳过该判据"
+        ),
     )
     max_payload_bytes: int = Field(
         4_194_304,
@@ -527,6 +551,13 @@ class ExecutionSettings(BaseSettings):
     )
     lease_ttl_seconds: int = Field(
         120, ge=10, description="心跳超过该时长未续则视为僵尸租约（P1-7）"
+    )
+    # ── V3.11.0：执行器 worker 池（多引擎端点间并行） ──
+    max_workers: int = Field(
+        0,
+        ge=0,
+        le=64,
+        description="执行器工作线程数（EXECUTION_MAX_WORKERS）；0 表示与引擎端点数一致",
     )
 
 

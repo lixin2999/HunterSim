@@ -165,6 +165,9 @@ class SensorDataConverter:
         msg.header = Header()
         msg.header.frame_id = "odom"
         msg.child_frame_id = "base_link"
+        # V3.11.0：显式传入的仿真时钟 stamp（缺省保持零值，由调用方决定是否打标）
+        if timestamp is not None:
+            msg.header.stamp = timestamp
 
         msg.pose.pose.position.x = x
         msg.pose.pose.position.y = y

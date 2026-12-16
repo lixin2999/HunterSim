@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
+from hunter_sim.common.clock import ClockHook
 from hunter_sim.common.exceptions import (
     CarlaSimulationError,
     ConfigurationError,
@@ -35,6 +36,7 @@ from hunter_sim.common.metrics import SENSOR_FRAMES_DROPPED_TOTAL
 from hunter_sim.common.models import SensorType
 from hunter_sim.common.utils import get_logger
 from hunter_sim.scene_runner.custom_scenario import CustomScenarioBase
+from hunter_sim.scene_runner.determinism import apply_seed, derive_seed
 from hunter_sim.scene_runner.event_detector import EventDetector, TriggerMetrics
 from hunter_sim.scene_runner.scene_config import (
     EgoVehicleConfig,
@@ -254,6 +256,16 @@ _EDGE_GEAR_SHIFT_STOP_MS = 0.5
 #: V3.8.4：最小车距采样上限（防超长场景内存膨胀）。
 _MAX_MIN_DISTANCE_SAMPLES = 20000
 
+#: V3.11.0：TTC/THW 采样上限（与 min_distance 同量级，同源导出供评估）。
+_MAX_HEADWAY_SAMPLES = 20000
+#: V3.11.0：跟踪采样间隔（秒）与上限：车道中心线投影 RPC 限频 2Hz。
+_TRACKING_SAMPLE_INTERVAL_S = 0.5
+_MAX_TRACKING_SAMPLES = 2000
+
+#: V3.11.0：TTC 低于该值时导出虚拟危险区（与发布器 stop 阈值一致）
+_VIL_ZONE_TTC_S = 1.5
+_VIL_ZONE_RADIUS_M = 3.0
+
 #: 事件度量纵向加速度的一阶低通系数（与面板/遥测口径一致）。
 _ACCEL_EMA_ALPHA = 0.5
 
@@ -397,6 +409,8 @@ class BuiltinScenario(CustomScenarioBase):
         traffic_manager_port: int = _AUTOPILOT_TM_PORT,
         control_driver: Optional[Callable[[float], Any]] = None,
         edge_link_sink: Optional[Callable[..., Any]] = None,
+        seed: Optional[int] = None,
+        case_key: str = "",
     ) -> None:
         super().__init__(config, state_manager, event_detector)
         self._transform_factory = transform_factory
@@ -471,7 +485,8 @@ class BuiltinScenario(CustomScenarioBase):
         # V3.9.0：真 SIL 外部控制扩展点。control_driver 非空即由车端 /cmd_vel
         # 驱动自车（绕过脚本确定性纵向/车道保持控制）；edge_link_sink 把已编码的
         # 传感器产物馈送到 Kafka 上行（不重复编码）。
-        self._control_driver = control_driver
+        # V3.11.0：ClockHook 包装后新签名收 (delta, sim_time, step_id)，旧单参自动回退
+        self._control_driver = ClockHook(control_driver) if control_driver is not None else None
         self._edge_link_sink = edge_link_sink
         # 外部控制态：倒车挡锁存 / 看门狗刹停 / 帧计数 / 最近指令（面板诊断用）
         self._edge_reverse: bool = False
@@ -488,6 +503,12 @@ class BuiltinScenario(CustomScenarioBase):
         self._ego_phys_stuck_next_probe_at_s: float = 0.0
         self._ego_phys_stuck_probe_until_s: float = 0.0
         self.min_distance_samples: list[float] = []
+        # V3.11.0：TTC/THW 与跟踪采样（与 min_distance_samples 同源同生命周期，
+        # cleanup 不清空——评估在 cleanup 之后读取）
+        self.ttc_samples: list[float] = []
+        self.thw_samples: list[float] = []
+        self.tracking_samples: list[dict[str, Any]] = []
+        self._next_tracking_sample_at_s: float = 0.0
         # V3.8.18：传感器诊断——每流编码队列丢帧计数与标称帧率（面板展示
         # 实际/标称 fps 与丢帧数，定位「fps 低于标称」是丢帧还是 tick 上限）。
         self._frame_drops: dict[str, int] = {}
@@ -521,11 +542,22 @@ class BuiltinScenario(CustomScenarioBase):
         # 「跟车条件不成立」告警限频时间戳
         self._no_lead_warned_at = 0.0
         self._cleaned = False
+        # V3.11.0：确定性种子（显式下发优先，缺省由 scene_id+case_key 派生）
+        self._seed = seed
+        self._case_key = case_key
+        self._effective_seed: Optional[int] = None
+        # V3.11.0：最近一 tick 的触发度量快照（VIL 下行约束取 TTC/THW 用）
+        self._last_trigger_metrics: Optional[TriggerMetrics] = None
 
     @property
     def ego_actor(self) -> Any:
         """自车 Actor（未生成时为 None）。"""
         return self._ego
+
+    @property
+    def effective_seed(self) -> Optional[int]:
+        """本次 setup 实际应用的确定性种子（未 setup 时为 None）。"""
+        return self._effective_seed
 
     @property
     def spawned_actor_ids(self) -> list[int]:
@@ -684,6 +716,12 @@ class BuiltinScenario(CustomScenarioBase):
         self._ego_phys_stuck_next_probe_at_s = 0.0
         self._ego_phys_stuck_probe_until_s = 0.0
         self.min_distance_samples = []
+        # V3.11.0：评估采样随 setup 重置（重下发场景不得携带上一轮样本）
+        self.ttc_samples = []
+        self.thw_samples = []
+        self.tracking_samples = []
+        self._next_tracking_sample_at_s = 0.0
+        self._last_trigger_metrics = None
         self._frame_drops = {}
         self._nominal_fps = {}
         self._traveled_distance_m = 0.0
@@ -697,6 +735,26 @@ class BuiltinScenario(CustomScenarioBase):
         self._slow_since_s = 0.0
         self._slow_warned_at_s = 0.0
         self._no_lead_warned_at = 0.0
+        # V3.11.0：外部控制态同步重置（重下发场景不得携带上一轮倒车锁存/计数）
+        self._edge_reverse = False
+        self._edge_watchdog_stale = False
+        self._edge_control_frames = 0
+        self._edge_stale_frames = 0
+        self._edge_last_linear_x = 0.0
+        self._edge_last_angular_z = 0.0
+        # V3.11.0：确定性种子——显式下发优先，缺省由 scene_id+case_key 派生；
+        # 落到 random/numpy/TM，保证同用例重复执行轨迹可复现
+        self._effective_seed = (
+            self._seed
+            if self._seed is not None
+            else derive_seed(self._config.scene_id, self._case_key)
+        )
+        apply_seed(self._effective_seed, self._traffic_manager)
+        logger.info(
+            f"scenario_setup stage=seed scene={self._config.scene_id} "
+            f"seed={self._effective_seed} case_key={self._case_key or '-'} "
+            f"explicit={self._seed is not None}"
+        )
 
         library = self._blueprint_library(world)
         logger.info(
@@ -816,7 +874,8 @@ class BuiltinScenario(CustomScenarioBase):
         self._reapply_post_spawn_controls_once()
         if self._control_driver is not None:
             # V3.9.0 真 SIL：自车由车端 /cmd_vel 驱动，脚本确定性控制完全让位
-            self._apply_edge_control(delta_seconds)
+            # V3.11.0：同步广播仿真时钟（timestamp = tick_count × 固定步长）
+            self._apply_edge_control(delta_seconds, timestamp)
         else:
             self._apply_ego_manual_speed(delta_seconds)
         self._advance_scripted_walkers(delta_seconds)
@@ -839,6 +898,7 @@ class BuiltinScenario(CustomScenarioBase):
             return
         try:
             metrics = self._trigger_metrics(world, timestamp, delta_seconds)
+            self._last_trigger_metrics = metrics
             fired = self._event_detector.update_scene_triggers(timestamp, metrics)
             self._apply_scene_event_actions(fired)
         except Exception as exc:  # noqa: BLE001  事件评估失败不阻断仿真
@@ -847,6 +907,58 @@ class BuiltinScenario(CustomScenarioBase):
     def check_finish(self, world: Any, timestamp: float) -> bool:
         """运行时长达到 ``duration_seconds`` 时结束场景。"""
         return self.elapsed_seconds >= self._config.duration_seconds
+
+    def vil_constraint_snapshot(self) -> dict[str, Any]:
+        """VIL 下行约束度量快照（V3.11.0 Step C）。
+
+        读最近一 tick 的触发度量（TTC/THW）；TTC 低于停车阈值时以最近
+        交通参与者位置为虚拟危险区中心。无度量时返回空 dict（发布器不
+        产生约束，车端 ttl 自然失效）。只导出度量，不产生任何指令。
+        """
+        metrics = self._last_trigger_metrics
+        if metrics is None:
+            return {}
+        snapshot: dict[str, Any] = {
+            "ttc_s": metrics.time_to_collision_s,
+            "thw_s": metrics.time_headway_s,
+            "speed_ms": metrics.speed_ms,
+        }
+        ttc = metrics.time_to_collision_s
+        if ttc is not None and ttc < _VIL_ZONE_TTC_S:
+            location = self._nearest_participant_location()
+            if location is not None:
+                snapshot["danger_zone"] = {
+                    "x": location[0],
+                    "y": location[1],
+                    "radius_m": _VIL_ZONE_RADIUS_M,
+                    "level": "stop",
+                    "reason": f"TTC {ttc:.2f}s conflict zone",
+                }
+        return snapshot
+
+    def _nearest_participant_location(self) -> Optional[tuple[float, float]]:
+        """最近交通参与者的世界坐标（无参与者/读取失败返回 None）。"""
+        ego = self._ego
+        if ego is None:
+            return None
+        try:
+            ego_loc = ego.get_transform().location
+            ex, ey = float(ego_loc.x), float(ego_loc.y)
+        except Exception:  # noqa: BLE001  Actor 可能已失效
+            return None
+        best: Optional[tuple[float, float]] = None
+        best_d = float("inf")
+        for actor in self._actor_by_participant.values():
+            try:
+                loc = actor.get_transform().location
+                x, y = float(loc.x), float(loc.y)
+            except Exception:  # noqa: BLE001
+                continue
+            distance = (x - ex) ** 2 + (y - ey) ** 2
+            if distance < best_d:
+                best_d = distance
+                best = (x, y)
+        return best
 
     def cleanup(self, world: Any) -> None:
         """销毁本场景生成的全部 Actor 与传感器（幂等）。
@@ -1479,8 +1591,28 @@ class BuiltinScenario(CustomScenarioBase):
         场景改用确定性纵向控制（P + 巡航前馈）绕开 TM 速度环；弯道/复杂路况仍交
         TM。可用场景参数 ``ego_drive_mode`` 或环境变量 ``HUNTER_SIM_EGO_DRIVE``
         （auto|tm|manual）强制。
+
+        V3.9.3：真 SIL（``control_driver`` 非空）下自车唯一控制源是车端
+        ``/cmd_vel``。``_spawn_ego`` 可能已按 ``ego_vehicle.autopilot`` 打开 TM，
+        若此处仍走 TM/确定性配置，TM 会接管并覆盖 ``apply_control``（现场表现为
+        面板控制源 EdgeLink、/cmd_vel 有帧但自车 0.00 m/s）。因此必须先解除
+        TM autopilot 并跳过初始速度配置；``initial_speed_ms`` 只作评估期望值。
         """
         if self._ego is None:
+            return
+        if self._control_driver is not None:
+            set_autopilot = getattr(self._ego, "set_autopilot", None)
+            if callable(set_autopilot):
+                try:
+                    set_autopilot(False)
+                except Exception as exc:  # noqa: BLE001  Mock/TM 未就绪
+                    logger.debug(f"ego autopilot disable failed: {exc}")
+            logger.info(
+                "ego_drive_mode=external_edge_control: control_driver 已接管自车，"
+                "已解除 TM autopilot 并跳过初始速度配置（场景 initial_speed=%.1f m/s "
+                "仅作评估期望）",
+                float(self._config.ego_vehicle.initial_speed_ms),
+            )
             return
         speed = float(self._config.ego_vehicle.initial_speed_ms)
         if speed <= 0:
@@ -1605,12 +1737,22 @@ class BuiltinScenario(CustomScenarioBase):
             if not self._is_ego_brake_action(action_type):
                 continue
             if not self._ego_deterministic:
-                logger.info(
-                    "scene_event_action deferred_to_traffic_manager: event=%s action=%s "
-                    "（未启用确定性控制，自车避让由 TM 负责）",
-                    getattr(definition, "event_id", "?"),
-                    action_type,
-                )
+                if self._control_driver is not None:
+                    # V3.9.3：真 SIL 自车由车端全栈 /cmd_vel 控制，场景事件动作
+                    # 不得再改脚本纵向目标（评估裁决的是被测系统自身行为）。
+                    logger.info(
+                        "scene_event_action deferred_to_edge_control: event=%s action=%s "
+                        "（真 SIL：自车由车端 /cmd_vel 控制，场景事件不接管纵向）",
+                        getattr(definition, "event_id", "?"),
+                        action_type,
+                    )
+                else:
+                    logger.info(
+                        "scene_event_action deferred_to_traffic_manager: event=%s action=%s "
+                        "（未启用确定性控制，自车避让由 TM 负责）",
+                        getattr(definition, "event_id", "?"),
+                        action_type,
+                    )
                 continue
             params = getattr(definition, "action_parameters", {}) or {}
             raw = params.get("target_speed", params.get("target_speed_ms", 0.0))
@@ -1672,6 +1814,17 @@ class BuiltinScenario(CustomScenarioBase):
                 getattr(definition, "event_id", "?"),
                 action_type,
                 params,
+            )
+            return
+        if self._control_driver is not None:
+            # V3.9.3：真 SIL 自车纵向由车端 /cmd_vel 决定，场景事件不得改写
+            # 脚本/TM 期望速度（评估裁决的是被测系统自身行为）。
+            logger.info(
+                "scene_event_action deferred_to_edge_control: event=%s action=%s "
+                "target=%.1f（真 SIL：自车由车端 /cmd_vel 控制，场景事件不接管纵向）",
+                getattr(definition, "event_id", "?"),
+                action_type,
+                target,
             )
             return
         if self._ego_deterministic:
@@ -1784,7 +1937,13 @@ class BuiltinScenario(CustomScenarioBase):
         self._post_tick_done = True
         ego_cmds: list[str] = []
         ego_cfg = self._config.ego_vehicle
-        if self._ego is not None and ego_cfg.autopilot and not self._ego_deterministic:
+        if (
+            self._ego is not None
+            and ego_cfg.autopilot
+            and not self._ego_deterministic
+            and self._control_driver is None
+        ):
+            # V3.9.3：真 SIL 下不得在首 tick 后把自车重新交给 TM（会覆盖车端 /cmd_vel）
             set_autopilot = getattr(self._ego, "set_autopilot", None)
             if callable(set_autopilot):
                 try:
@@ -2155,7 +2314,12 @@ class BuiltinScenario(CustomScenarioBase):
             steer=steer,
         )
 
-    def _apply_edge_control(self, delta_seconds: float) -> None:
+    def _apply_edge_control(
+        self,
+        delta_seconds: float,
+        sim_time: Optional[float] = None,
+        step_id: Optional[int] = None,
+    ) -> None:
         """真 SIL 外部控制：把车端 /cmd_vel（Twist）换算成油门/刹车/转向。
 
         V3.9.0：``control_driver`` 非空时接管自车，脚本确定性纵向控制与车道
@@ -2172,10 +2336,13 @@ class BuiltinScenario(CustomScenarioBase):
         """
         if self._ego is None or self._control_driver is None:
             return
+        # V3.11.0：step_id 缺省时由 sim_time/固定步长派生（旧单参调用路径兼容）
+        if step_id is None and sim_time is not None and delta_seconds > 0.0:
+            step_id = int(round(sim_time / delta_seconds))
         control: Any = None
         failed = False
         try:
-            control = self._control_driver(delta_seconds)
+            control = self._control_driver(delta_seconds, sim_time, step_id)
         except Exception as exc:  # noqa: BLE001  控制源异常按断流处理，不阻断仿真
             logger.warning(f"edge control_driver failed: {exc}")
             failed = True
@@ -2290,7 +2457,10 @@ class BuiltinScenario(CustomScenarioBase):
         else:
             throttle = _EGO_SPEED_FEEDFORWARD
             brake = 0.0
-        speed = max(abs(current), _EDGE_STEER_MIN_SPEED_MS)
+        # V3.9.3：静止起步用「指令目标速度」与当前速度的较大者做分母。原实现只用
+        # abs(current)，起步瞬间 v=1.2/ω=0.5 被 0.5 下限放大成满舵 -1.000，车辆带着
+        # 满舵起步易打滑画龙；目标为 0（停车）时仍退回 0.5 下限防除零。
+        speed = max(abs(linear_x), abs(current), _EDGE_STEER_MIN_SPEED_MS)
         steer_rad = math.atan(_EGO_LANE_WHEELBASE_M * angular_z / speed)
         steer_rad = max(
             -_EGO_LANE_MAX_STEER_RAD, min(_EGO_LANE_MAX_STEER_RAD, steer_rad)
@@ -2417,8 +2587,19 @@ class BuiltinScenario(CustomScenarioBase):
         if self._ego is None:
             return
         ego_cfg = self._config.ego_vehicle
-        desired = float(getattr(ego_cfg, "initial_speed_ms", 0.0) or 0.0)
+        if self._control_driver is not None:
+            # V3.9.3：真 SIL 的期望速度是车端 /cmd_vel，而非场景 initial_speed_ms；
+            # 看门狗刹停期间的零速属安全语义，不计入卡滞。
+            if self._edge_watchdog_stale:
+                self._slow_since_s = 0.0
+                return
+            desired = abs(float(self._edge_last_linear_x or 0.0))
+            control_source = "edge_link"
+        else:
+            desired = float(getattr(ego_cfg, "initial_speed_ms", 0.0) or 0.0)
+            control_source = "script"
         if desired <= 0.0:
+            self._slow_since_s = 0.0
             return
         if self._ego_event_brake_active() is not None:
             # 事件制动生效中的主动停车不是「卡低速」，不告警（避免误归因 TM 避让）。
@@ -2456,7 +2637,7 @@ class BuiltinScenario(CustomScenarioBase):
         )
         logger.warning(
             "ego_speed_stuck: desired=%.1f m/s actual=%.2f m/s (throttle=%.2f brake=%.2f) "
-            "已持续 %.0fs；scripted_walkers=%s tm_managed=%d autopilot=%s"
+            "已持续 %.0fs；scripted_walkers=%s tm_managed=%d autopilot=%s control_source=%s"
             "—— brake 高且 walkers 非空多为 TM 为避让人/车而低速；throttle 高却不动多为物理卡滞/坡道/碰撞。",
             desired,
             actual,
@@ -2466,6 +2647,7 @@ class BuiltinScenario(CustomScenarioBase):
             walkers or "无",
             len(self._tm_managed),
             getattr(ego_cfg, "autopilot", False),
+            control_source,
         )
 
     def _tm_lead_speed(self) -> Optional[float]:
@@ -2521,6 +2703,8 @@ class BuiltinScenario(CustomScenarioBase):
             and len(self.min_distance_samples) < _MAX_MIN_DISTANCE_SAMPLES
         ):
             self.min_distance_samples.append(float(gap))
+        # V3.11.0：跟踪采样（车道中心线/期望速度为真值，限频 2Hz）
+        self._maybe_sample_tracking(metrics, timestamp)
         if lead_gap is None:
             self._warn_follow_condition_unmet()
             return metrics
@@ -2528,7 +2712,96 @@ class BuiltinScenario(CustomScenarioBase):
         closing = metrics.speed_ms - (lead_speed or 0.0)
         if closing > 0.1:
             metrics.time_to_collision_s = lead_gap / closing
+        # V3.11.0：TTC/THW 与 min_distance_samples 同源导出（评估三组指标喂入）
+        ttc = metrics.time_to_collision_s
+        if (
+            ttc is not None
+            and math.isfinite(ttc)
+            and len(self.ttc_samples) < _MAX_HEADWAY_SAMPLES
+        ):
+            self.ttc_samples.append(float(ttc))
+        thw = metrics.time_headway_s
+        if (
+            thw is not None
+            and math.isfinite(thw)
+            and len(self.thw_samples) < _MAX_HEADWAY_SAMPLES
+        ):
+            self.thw_samples.append(float(thw))
         return metrics
+
+    def _maybe_sample_tracking(self, metrics: TriggerMetrics, timestamp: float) -> None:
+        """V3.11.0：按间隔导出跟踪采样（横向=车道中心线偏移，纵向=期望速度偏差）。"""
+        if self._ego is None or timestamp < self._next_tracking_sample_at_s:
+            return
+        if len(self.tracking_samples) >= _MAX_TRACKING_SAMPLES:
+            return
+        self._next_tracking_sample_at_s = timestamp + _TRACKING_SAMPLE_INTERVAL_S
+        sample: dict[str, Any] = {
+            "sim_time": float(timestamp),
+            "speed_ms": float(metrics.speed_ms),
+            "acceleration_ms2": float(metrics.acceleration_ms2),
+        }
+        ref_speed = (
+            self._ego_manual_speed
+            if self._ego_manual_speed > 0.0
+            else float(self._config.ego_vehicle.initial_speed_ms)
+        )
+        if ref_speed > 0.0:
+            sample["speed_error_ms"] = float(metrics.speed_ms) - ref_speed
+        lateral = self._lane_center_offset()
+        if lateral is not None:
+            sample["lateral_error_m"] = lateral
+        control = self._ego_control_readback()
+        if control is not None:
+            sample["throttle"], sample["brake"], sample["steer"] = control
+        self.tracking_samples.append(sample)
+
+    def _lane_center_offset(self) -> Optional[float]:
+        """自车到车道中心线的距离（米）；地图/接口缺失时返回 None。"""
+        world = self._world
+        if world is None or self._ego is None:
+            return None
+        try:
+            carla_map = world.get_map()
+            get_waypoint = getattr(carla_map, "get_waypoint", None)
+            if not callable(get_waypoint):
+                return None
+            location = self._ego.get_transform().location
+            try:
+                import carla  # noqa: PLC0415  真实 CARLA 环境下用原生 Location
+
+                probe: Any = carla.Location(
+                    x=location.x, y=location.y, z=location.z
+                )
+            except ImportError:
+                probe = SimpleNamespace(x=location.x, y=location.y, z=location.z)
+            waypoint = get_waypoint(probe, project_to_road=True)
+            if waypoint is None:
+                return None
+            center = waypoint.transform.location
+            return math.hypot(
+                float(center.x) - float(location.x),
+                float(center.y) - float(location.y),
+            )
+        except Exception:  # noqa: BLE001  Mock/地图接口差异：跳过横向真值
+            return None
+
+    def _ego_control_readback(self) -> Optional[tuple[float, float, float]]:
+        """读回自车油门/制动/转向（TM 模式用 get_control，失败退确定性控制缓存）。"""
+        if self._ego is None:
+            return None
+        getter = getattr(self._ego, "get_control", None)
+        if callable(getter):
+            try:
+                control = getter()
+                return (
+                    float(getattr(control, "throttle", 0.0)),
+                    float(getattr(control, "brake", 0.0)),
+                    float(getattr(control, "steer", 0.0)),
+                )
+            except Exception:  # noqa: BLE001  Mock/无控制接口：退缓存值
+                pass
+        return (self._ego_ctrl_throttle, self._ego_ctrl_brake, self._ego_ctrl_steer)
 
     def _warn_follow_condition_unmet(self) -> None:
         """跟车类事件永远不可能触发时限频告警（补上「0 条事件」的归因缺环）。

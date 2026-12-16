@@ -1,9 +1,10 @@
-"""串行仿真执行器（单 CARLA 世界）。
+"""仿真执行器（V3.11.0：多引擎端点间并行，单端点单世界约束不变）。
 
 职责：
-- 串行消费实例队列（同一时刻只运行一个场景，满足 CARLA 单世界约束）；
+- worker 池消费实例队列（``EXECUTION_MAX_WORKERS``，缺省=端点数）；出队先经
+  ``EnginePool.pick_free_endpoint`` 选点，无空闲端点指数退避重排队而非失败；
 - ``create``/``submit`` 立即返回，地图加载（10~30s）在后台线程完成；
-- 场景映射、VIL 运行时装配、看门狗与终态结果发布；
+- 场景映射、VIL 运行时装配、看门狗（含 stale 租约回收）与终态结果发布；
 - 传感器帧汇聚（FrameHub → MJPEG/截图）与 mcap 录制（→ sensor_file）；
 - 重启恢复：由 ``InstanceStore`` 在启动时把非终态实例标记为 failed。
 
@@ -12,6 +13,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import queue
 import shutil
@@ -20,12 +22,13 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 from hunter_sim.cloud.connector import CloudConnector
 from hunter_sim.cloud.edge_link import EdgeLinkRuntime
 from hunter_sim.cloud.node_result_producer import NodeResultProducer, build_node_result
 from hunter_sim.common.exceptions import (
+    CalibrationMismatchError,
     CarlaSimulationError,
     ConfigurationError,
 )
@@ -33,7 +36,12 @@ from hunter_sim.common.metrics import RECORDING_EVENTS_TOTAL
 from hunter_sim.common.models import HunterSimSettings, SimMode
 from hunter_sim.common.utils import get_logger
 from hunter_sim.eval_service.evaluation_engine import EvaluationEngine, SceneEvaluationResult
-from hunter_sim.execution.plane import ExecutionPlane
+from hunter_sim.execution.engine_pool import (
+    EngineEndpoint,
+    EngineUnavailable,
+    parse_engine_endpoints,
+)
+from hunter_sim.execution.plane import ExecutionPlane, ExecutionUnavailable
 from hunter_sim.platform_adapter.artifacts import ArtifactManager, ArtifactResult
 from hunter_sim.platform_adapter.config import AdapterSettings
 from hunter_sim.platform_adapter.models import (
@@ -50,6 +58,11 @@ from hunter_sim.platform_adapter.scene_mapper import (
     SceneMappingError,
     map_scene_config,
     resolve_mode,
+)
+from hunter_sim.platform_adapter.replay_bundle import (
+    MAX_CLOCK_TICKS,
+    ClockTick,
+    ReplayBundleBuilder,
 )
 from hunter_sim.platform_adapter.store import InstanceStore
 from hunter_sim.platform_adapter.vil import VILRuntime
@@ -71,6 +84,10 @@ _RETENTION_SWEEP_INTERVAL_S = 300.0
 _UPLOAD_DRAIN_TIMEOUT_S = 10.0
 # 录制期间磁盘剩余检查周期（秒）：低于阈值时中途停录，避免写满卷
 _DISK_CHECK_INTERVAL_S = 5.0
+# V3.11.0：引擎全忙重排队退避（秒）：首次延迟 / 上限 / 最大重试次数
+_REQUEUE_BASE_DELAY_S = 0.5
+_REQUEUE_MAX_DELAY_S = 30.0
+_MAX_REQUEUE_ATTEMPTS = 60
 
 
 def _edge_link_override(scene: SceneConfig) -> Optional[dict[str, Any]]:
@@ -114,9 +131,21 @@ class _RunContext:
     ros_bridge: Optional[Any] = None
     # V3.8.18：ROS2 桥接不可用原因（disabled=未启用 / unavailable=rclpy 缺失或初始化失败）
     ros_reason: str = "disabled"
+    # V3.11.0：逐 tick 时钟采样（回放包 clock_log.jsonl；超限截断尾部）
+    clock_ticks: list[ClockTick] = field(default_factory=list)
+
+    def add_clock_tick(self, sim_time: float, step_id: int) -> None:
+        """记录一次 tick 的 (sim_time, step_id, 墙钟)（回放对齐用）。"""
+        if len(self.clock_ticks) >= MAX_CLOCK_TICKS:
+            return
+        self.clock_ticks.append(ClockTick(float(sim_time), int(step_id), time.time()))
 
     def add_sample(self, ego: dict[str, Any], sim_time: float) -> None:
-        """按 10Hz 采样自车状态（供评估引擎消费）。"""
+        """按 10Hz 采样自车状态（供评估引擎消费）。
+
+        V3.11.0：样本打标 sim_time/step_id/run_id（统一时钟契约，
+        评估按 sim_time 排序去重，回放包可溯源到具体 run）。
+        """
         if sim_time - self.last_sample_time < _SAMPLE_INTERVAL_S:
             return
         if len(self.samples) >= _MAX_SAMPLES:
@@ -126,6 +155,9 @@ class _RunContext:
             {
                 "time_stamp": sim_time,
                 "timestamp": sim_time,
+                "sim_time": float(ego.get("sim_time", sim_time)),
+                "step_id": ego.get("step_id"),
+                "run_id": self.record.run_id or None,
                 "vehicle_speed": float(ego.get("velocity", 0.0)),
                 "acceleration": (float(ego.get("acceleration", 0.0)), 0.0, 0.0),
                 "steering": float(ego.get("steering", 0.0)),
@@ -135,15 +167,58 @@ class _RunContext:
         )
 
 
+def _ordered_samples(samples: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """评估输入按 sim_time 排序去重（V3.11.0；旧样本回退 time_stamp）。
+
+    同一 sim_time 的重复样本保留最后一条（重跑/重采样场景下后帧更新）。
+    """
+    keyed: dict[float, dict[str, Any]] = {}
+    for sample in samples:
+        raw = sample.get("sim_time", sample.get("time_stamp", sample.get("timestamp")))
+        if raw is None:
+            continue
+        try:
+            key = float(raw)
+        except (TypeError, ValueError):
+            continue
+        keyed[key] = sample
+    return [keyed[key] for key in sorted(keyed)]
+
+
+def _float_samples(raw: Any) -> list[float]:
+    """采样列表安全转 float（V3.11.0；非列表/非法元素跳过，不阻断评估）。"""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    result: list[float] = []
+    for item in raw:
+        try:
+            value = float(item)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            result.append(value)
+    return result
+
+
+def _criteria_float(value: Any) -> Optional[float]:
+    """平台可选判据阈值安全转 float（V3.11.0；None/非法返回 None 不参与裁决）。"""
+    if value is None:
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
+
+
 class SimulationExecutor:
-    """单世界串行执行器。
+    """多引擎并行执行器（V3.11.0；单端点单 owner 语义不变）。
 
     Args:
-        settings: 全局配置（CARLA/Kafka/Cloud/VIL）。
+        settings: 全局配置（CARLA/Kafka/Cloud/VIL/Execution）。
         adapter_settings: 适配器配置（产物目录/看门狗等）。
         store: 实例注册表。
         plane: 执行平面（可注入测试替身）。
-        runner_factory: 透传执行平面的运行器工厂（测试用）。
     """
 
     def __init__(
@@ -164,7 +239,17 @@ class SimulationExecutor:
         self._deadlines: dict[str, float] = {}
         self._stop_reasons: dict[str, str] = {}
         self._pause_requested: set[str] = set()
-        self._worker: Optional[threading.Thread] = None
+        # V3.11.0：worker 池（端点间并行）与选点/重排队状态
+        self._workers: list[threading.Thread] = []
+        self._endpoint_candidates: list[EngineEndpoint] = parse_engine_endpoints(
+            settings.execution.engine_endpoints,
+            settings.carla,
+            settings.execution.max_engines,
+        )
+        configured_workers = int(getattr(settings.execution, "max_workers", 0) or 0)
+        self._max_workers = max(1, configured_workers or len(self._endpoint_candidates))
+        self._assigned_endpoints: dict[str, EngineEndpoint] = {}
+        self._requeue_attempts: dict[str, int] = {}
         self._watchdog: Optional[threading.Thread] = None
         self._shutdown = threading.Event()
         self._evaluator = EvaluationEngine()
@@ -179,30 +264,39 @@ class SimulationExecutor:
     # ── 生命周期 ────────────────────────────────────────────────────────────
 
     def start(self) -> None:
-        """启动工作线程与看门狗。"""
-        if self._worker is not None and self._worker.is_alive():
+        """启动 worker 池与看门狗（V3.11.0：线程数=EXECUTION_MAX_WORKERS，缺省=端点数）。"""
+        if any(worker.is_alive() for worker in self._workers):
             return
         self._shutdown.clear()
-        self._worker = threading.Thread(
-            target=self._worker_loop, name="CarlaAdapterWorker", daemon=True
-        )
+        self._workers = [
+            threading.Thread(
+                target=self._worker_loop,
+                name=f"CarlaAdapterWorker-{index}",
+                daemon=True,
+            )
+            for index in range(self._max_workers)
+        ]
         self._watchdog = threading.Thread(
             target=self._watchdog_loop, name="CarlaAdapterWatchdog", daemon=True
         )
-        self._worker.start()
+        for worker in self._workers:
+            worker.start()
         self._watchdog.start()
-        logger.info("Simulation executor started (serial single-world queue)")
+        logger.info(
+            f"Simulation executor started (workers={self._max_workers}, "
+            f"engine_endpoints={len(self._endpoint_candidates)})"
+        )
 
     def stop(self) -> None:
-        """停止工作线程、看门狗并释放执行平面。"""
+        """停止 worker 池、看门狗并释放执行平面。"""
         self._shutdown.set()
-        worker = self._worker
+        workers = self._workers
         watchdog = self._watchdog
-        if worker is not None:
+        for worker in workers:
             worker.join(timeout=5.0)
         if watchdog is not None:
             watchdog.join(timeout=5.0)
-        self._worker = None
+        self._workers = []
         self._watchdog = None
         self._stop_connector()
         self._stop_result_producer()
@@ -215,10 +309,11 @@ class SimulationExecutor:
     # ── 入队/控制 ───────────────────────────────────────────────────────────
 
     def submit(self, record: InstanceRecord, *, restart: bool = False) -> None:
-        """把实例（按当前 revision）加入串行队列并立即返回。
+        """把实例（按当前 revision）加入执行队列并立即返回。
 
         平台 ``submit_scenario`` 可能在实例运行中到达：``restart=True`` 时先停止
-        当前运行器，工作线程随后按新 revision 重新装配（同一场景只跑最新版本）。
+        当前运行器，工作线程随后按新 revision 重新装配（同一实例只跑最新版本；
+        同场景不同 run/case_key 的实例可在不同端点并行）。
         """
         record.revision += 1
         record.status = PLATFORM_PENDING
@@ -229,7 +324,10 @@ class SimulationExecutor:
         record.result = None
         record.finished_at = None
         record.watchdog_deadline = 0.0
+        record.phase = ""
         self._store.update(record)
+        with self._lock:
+            self._requeue_attempts.pop(record.instance_id, None)
         if restart:
             self._interrupt(record.instance_id, "restart")
         self._queue.put((record.instance_id, record.revision))
@@ -256,6 +354,7 @@ class SimulationExecutor:
             status=PLATFORM_RUNNING,
             carla_status="PAUSED",
             message="paused",
+            phase="PAUSED",
         )
         return self._store.get(instance_id)
 
@@ -277,6 +376,7 @@ class SimulationExecutor:
             status=PLATFORM_RUNNING,
             carla_status="RUNNING",
             message=None,
+            phase="RUNNING",
         )
         return self._store.get(instance_id)
 
@@ -294,6 +394,7 @@ class SimulationExecutor:
             carla_status="CANCELED",
             message=reason,
             finished_at=time.time(),
+            phase="CLEANUP",
         )
         self._publish_node_result(instance_id)
         return self._store.get(instance_id)
@@ -461,7 +562,12 @@ class SimulationExecutor:
     # ── 工作线程 ────────────────────────────────────────────────────────────
 
     def _worker_loop(self) -> None:
-        """串行消费队列；邻近 revision 被合并（只跑最新场景）。"""
+        """worker 池消费队列；邻近 revision 被合并（同一实例只跑最新场景）。
+
+        V3.11.0：出队先经 ``EnginePool.pick_free_endpoint`` 选点（地图亲和），
+        无空闲端点 → 指数退避重排队而非 ``EngineUnavailable`` 失败；
+        并行发生在端点之间，单端点单 owner（carla_mailbox busy 语义）不变。
+        """
         while not self._shutdown.is_set():
             try:
                 instance_id, revision = self._queue.get(timeout=0.2)
@@ -473,6 +579,12 @@ class SimulationExecutor:
                     continue
                 if record.status in TERMINAL_STATUSES:
                     continue
+                endpoint = self._pick_endpoint(record)
+                if endpoint is None:
+                    self._requeue(record)
+                    continue
+                with self._lock:
+                    self._assigned_endpoints[instance_id] = endpoint
                 self._run(record)
             except SceneMappingError as exc:
                 self._fail_instance(instance_id, exc.code)
@@ -485,9 +597,55 @@ class SimulationExecutor:
                     self._deadlines.pop(instance_id, None)
                     self._stop_reasons.pop(instance_id, None)
                     self._pause_requested.discard(instance_id)
+                    self._assigned_endpoints.pop(instance_id, None)
                     for scene_id, mapped in list(self._scene_instances.items()):
                         if mapped == instance_id:
                             self._scene_instances.pop(scene_id, None)
+                latest = self._store.get(instance_id)
+                if latest is None or latest.status in TERMINAL_STATUSES:
+                    with self._lock:
+                        self._requeue_attempts.pop(instance_id, None)
+
+    def _pick_endpoint(self, record: InstanceRecord) -> Optional[EngineEndpoint]:
+        """为实例挑一个空闲引擎端点（同地图优先；全忙返回 None）。
+
+        执行平面替身无租约池时退化为声明顺序首端点（兼容单引擎测试桩）。
+        """
+        pool = getattr(self._plane, "pool", None)
+        picker = getattr(pool, "pick_free_endpoint", None)
+        if not callable(picker):
+            return self._endpoint_candidates[0] if self._endpoint_candidates else None
+        picked = picker(self._endpoint_candidates, prefer_map_id=_requested_map_id(record))
+        return cast(Optional[EngineEndpoint], picked)
+
+    def _requeue(self, record: InstanceRecord) -> bool:
+        """引擎全忙：指数退避后重新入队（返回 False 表示重试耗尽已落 FAILED）。"""
+        instance_id = record.instance_id
+        with self._lock:
+            attempts = self._requeue_attempts.get(instance_id, 0) + 1
+            self._requeue_attempts[instance_id] = attempts
+        if attempts > _MAX_REQUEUE_ATTEMPTS:
+            self._fail_instance(instance_id, "execution_unavailable:engine_busy_timeout")
+            return False
+        delay = min(_REQUEUE_MAX_DELAY_S, _REQUEUE_BASE_DELAY_S * (2 ** (attempts - 1)))
+        try:
+            self._store.patch(
+                instance_id,
+                carla_status="QUEUED",
+                message=f"engine busy, retry in {delay:.1f}s (attempt {attempts})",
+            )
+        except Exception as exc:  # noqa: BLE001  排队态回写失败不阻断重排队
+            logger.debug(f"Requeue state persist failed for {instance_id}: {exc}")
+        timer = threading.Timer(
+            delay, self._queue.put, args=((instance_id, record.revision),)
+        )
+        timer.daemon = True
+        timer.start()
+        logger.info(
+            f"Adapter instance requeued (all engines busy): instance={instance_id}, "
+            f"attempt={attempts}, delay={delay:.1f}s"
+        )
+        return True
 
     def _run(self, record: InstanceRecord) -> None:
         """装配并运行单个实例（阻塞直到场景结束/失败/取消）。"""
@@ -563,6 +721,15 @@ class SimulationExecutor:
                 "screenshot_quality": self._adapter.screenshot_quality,
                 "stream_max_width": self._adapter.stream_max_width,
             }
+            # V3.11.0：每 tick 记录时钟三元组（回放包）；桥接可用时同步广播 ROS /clock
+            publish_clock = getattr(ros_bridge, "publish_clock", None)
+
+            def _clock_tick(sim_time: float, step_id: int) -> None:
+                context.add_clock_tick(sim_time, step_id)
+                if callable(publish_clock):
+                    publish_clock(sim_time)
+
+            hooks["clock_hook"] = _clock_tick
             if mode is SimMode.VIL:
                 vil = VILRuntime(
                     self._settings,
@@ -570,6 +737,9 @@ class SimulationExecutor:
                     vehicle_id=record.vehicle_id,
                     vil_config=record.vil_config,
                     runner_provider=lambda: self._plane.get_runner(instance_id),
+                    # V3.11.0：标定版本/运行 ID 随下行约束透传（车端绑定与复现）
+                    calib_version=record.calib_version,
+                    run_id=record.run_id,
                 )
                 context.vil = vil
                 hooks["pose_driver"] = vil.step
@@ -589,6 +759,10 @@ class SimulationExecutor:
                         scene_id=scene.scene_id,
                         map_id=scene.map_id,
                         edge_config=edge_config,
+                        # V3.11.0：boot 会话帧透传 run/标定/种子（车端绑定与复现）
+                        run_id=record.run_id,
+                        calib_version=record.calib_version,
+                        seed=record.seed,
                     )
                     context.edge_link = edge_link
                     hooks["control_driver"] = edge_link.step
@@ -600,14 +774,21 @@ class SimulationExecutor:
             plane_instance = self._plane_instance(record, scene)
             runner = self._plane.ensure_runner(
                 plane_instance,
-                on_state_change=self._on_state_change,
+                # V3.11.0：回调绑定实例 ID（同场景多实例并行时不再按 scene_id 反查）
+                on_state_change=lambda snapshot, _iid=instance_id: self._on_state_change(
+                    snapshot, _iid
+                ),
                 on_event=None,
                 runner_hooks=hooks,
             )
             context.runner = runner
             if self._is_stale(record) or self._stop_reason_of(instance_id):
                 return
-            runner.load_scene(scene)
+            # V3.11.0：PREPARING 阶段——load_scene 内部先幂等清理上一场景残留
+            # Actor（_load_scene_impl → _cleanup）；失败/超时/取消均由 finally
+            # 的 plane.release → runner.destroy 走同一幂等清理路径
+            self._store.patch(instance_id, phase="PREPARING")
+            runner.load_scene(scene, seed=record.seed, case_key=record.case_key)
             if self._is_stale(record) or self._stop_reason_of(instance_id):
                 return
             if vil is not None:
@@ -617,6 +798,8 @@ class SimulationExecutor:
                 # 快速失败并明确报错，绝不静默回退脚本自车（避免「假 SIL」）
                 edge_link.start()
             runner.start()
+            with self._lock:
+                self._requeue_attempts.pop(instance_id, None)
             if self._pause_requested_of(instance_id):
                 runner.pause()
                 self._store.patch(
@@ -624,6 +807,7 @@ class SimulationExecutor:
                     status=PLATFORM_RUNNING,
                     carla_status="PAUSED",
                     message="paused",
+                    phase="RUNNING",
                 )
             else:
                 self._store.patch(
@@ -633,12 +817,22 @@ class SimulationExecutor:
                     message=None,
                     progress_percent=0.0,
                     current_time_s=0.0,
+                    phase="RUNNING",
                 )
             self._await_completion(context)
         except SceneMappingError as exc:
             self._fail_instance(instance_id, exc.code)
+        except CalibrationMismatchError as exc:
+            # V3.11.0：标定版本不一致直接 FAILED，不静默执行
+            self._fail_instance(instance_id, f"calibration_mismatch:{exc}")
         except (ConfigurationError, CarlaSimulationError) as exc:
             self._fail_instance(instance_id, f"scene_error:{exc}")
+        except (ExecutionUnavailable, EngineUnavailable) as exc:
+            # V3.11.0：端点被占（选点与租用间的竞态）→ 退避重排队；
+            # 其余装配失败（无客户端/地图加载失败）仍快速失败
+            if _is_busy_error(exc) and self._requeue(record):
+                return
+            self._fail_instance(instance_id, f"execution_unavailable:{exc}")
         except Exception as exc:  # noqa: BLE001  引擎不可用/装载失败
             logger.warning(f"Instance {instance_id} assembly failed: {exc}")
             self._fail_instance(instance_id, f"execution_unavailable:{exc}")
@@ -659,6 +853,18 @@ class SimulationExecutor:
             # 管理面必须停在「空闲等待下发」而不是退出：日志里没有这一行而
             # 进程随后消失，说明收尾路径把进程带崩了（CARLA 原生 fail-fast）
             logger.info(f"Manager idle: waiting for next scene (instance={instance_id})")
+            # V3.11.0：终态收尾阶段透出 CLEANUP（FAILED 保留 ERROR，重排队保持原 phase）
+            # 注意：必须在 idle 锚点日志之后，保证 release 后日志时序与 V3.5.4 契约一致
+            try:
+                current = self._store.get(instance_id)
+                if (
+                    current is not None
+                    and current.status in TERMINAL_STATUSES
+                    and current.status != PLATFORM_FAILED
+                ):
+                    self._store.patch(instance_id, phase="CLEANUP")
+            except Exception as exc:  # noqa: BLE001  phase 回写失败不影响收尾
+                logger.debug(f"Cleanup phase persist failed for {instance_id}: {exc}")
 
     def _stop_reason_of(self, instance_id: str) -> str:
         """当前实例的中断原因（无则空串）。"""
@@ -684,6 +890,7 @@ class SimulationExecutor:
                 break
             if not _runner_alive(runner):
                 break
+            self._renew_lease(instance_id)
             self._persist_progress(context)
             self._enforce_disk_gate(context)
             time.sleep(0.2)
@@ -712,12 +919,26 @@ class SimulationExecutor:
             self._fail_instance(instance_id, "watchdog_timeout")
             self._maybe_upload_on_failure(context)
             return
+        if reason == "lease_expired":
+            # V3.11.0：看门狗已回收 stale 租约并落 FAILED，此处只做录制收尾
+            self._maybe_upload_on_failure(context)
+            return
         snapshot = _safe_snapshot(runner)
         if snapshot is not None and snapshot.status.value == "failed":
             self._fail_instance(instance_id, snapshot.error_message or "scene_failed")
             self._maybe_upload_on_failure(context)
             return
         self._complete_instance(context, snapshot)
+
+    def _renew_lease(self, instance_id: str) -> None:
+        """运行中周期续租引擎心跳（V3.11.0；平面替身无心跳方法时安全跳过）。"""
+        heartbeat = getattr(self._plane, "heartbeat", None)
+        if not callable(heartbeat):
+            return
+        try:
+            heartbeat(instance_id)
+        except Exception as exc:  # noqa: BLE001  续租失败不阻断运行，看门狗兜底
+            logger.debug(f"Lease heartbeat failed for {instance_id}: {exc}")
 
     # ── 结果与发布 ──────────────────────────────────────────────────────────
 
@@ -727,14 +948,28 @@ class SimulationExecutor:
         """场景正常结束：评估、写产物、发布 sim_metrics/artifact。"""
         record = context.record
         instance_id = record.instance_id
+        # V3.11.0：已被看门狗/取消落终态的实例不再覆写为 SUCCEEDED
+        current = self._store.get(instance_id)
+        if current is not None and current.status in TERMINAL_STATUSES:
+            return
         elapsed = snapshot.elapsed_seconds if snapshot is not None else record.total_time_s
         evaluation = self._evaluate(context, completed=True)
         artifacts = self._write_artifacts(context, evaluation)
+        # V3.11.0：自包含回放包（manifest + 时钟日志，随 artifacts 上传与回传引用）
+        artifacts.extend(self._write_replay_bundle(context, evaluation.to_dict()))
         result = {
             "success": bool(evaluation.passed),
             "success_criteria_result": evaluation.success_criteria,
             "evaluation": evaluation.to_dict(),
             "artifacts": [artifact.to_public() for artifact in artifacts],
+            "replay_manifest": next(
+                (
+                    artifact.object_key
+                    for artifact in artifacts
+                    if artifact.name == "replay_manifest.json"
+                ),
+                None,
+            ),
         }
         self._store.patch(
             instance_id,
@@ -764,6 +999,7 @@ class SimulationExecutor:
             message=message,
             finished_at=time.time(),
             watchdog_deadline=0,
+            phase="ERROR",
         )
         logger.warning(f"Adapter instance failed: {instance_id}: {message}")
         self._publish_node_result(instance_id)
@@ -785,10 +1021,46 @@ class SimulationExecutor:
         min_safe = criteria.get("min_safe_distance")
         max_dev = criteria.get("max_speed_deviation")
         desired_speed = float(context.scene.ego_vehicle.initial_speed_ms)
+        # V3.9.3：SIL 期望速度口径显式化——真 SIL 下车端全栈（mapping cruise 上限等）
+        # 决定实际巡航行速，与场景 initial_speed_ms 不一定相等。平台/场景可在
+        # success_criteria 用 desired_speed_ms（或 target_speed_ms）显式对齐；
+        # 未下发时保持 initial_speed_ms 并 WARN，避免「车端按自身限速稳定巡航却判
+        # 欠速失败」被误读为被测系统缺陷。
+        explicit_desired = criteria.get("desired_speed_ms", criteria.get("target_speed_ms"))
+        if explicit_desired is not None:
+            try:
+                parsed_desired = float(explicit_desired)
+            except (TypeError, ValueError):
+                parsed_desired = 0.0
+            if parsed_desired > 0.0:
+                desired_speed = parsed_desired
+        elif context.edge_link is not None and desired_speed > 0.0:
+            logger.warning(
+                "edge_eval_desired_speed: SIL 评估未下发 success_criteria.desired_speed_ms，"
+                "沿用场景 initial_speed_ms=%.2f m/s；若与车端巡航上限不一致，请在"
+                "success_criteria 显式下发 desired_speed_ms 对齐，避免欠速误判",
+                desired_speed,
+            )
         raw_samples = getattr(runner, "min_distance_samples", None)
         min_distances = (
             [float(v) for v in raw_samples] if isinstance(raw_samples, (list, tuple)) else []
         )
+        # V3.11.0：TTC/THW/跟踪采样同源喂入三组指标（自定义场景缺省空）；
+        # 孪生帧取 VILRuntime 一致性采样，评估端按 sim_time 与 ego 插值对齐
+        ttc_samples = _float_samples(getattr(runner, "ttc_samples", None))
+        thw_samples = _float_samples(getattr(runner, "thw_samples", None))
+        raw_tracking = getattr(runner, "tracking_samples", None)
+        tracking_samples = (
+            [dict(item) for item in raw_tracking if isinstance(item, dict)]
+            if isinstance(raw_tracking, (list, tuple))
+            else []
+        )
+        twin_samples: list[dict[str, Any]] = []
+        if context.vil is not None:
+            try:
+                twin_samples = list(context.vil.consistency_samples)
+            except Exception:  # noqa: BLE001  诊断读取失败不阻断评估
+                twin_samples = []
         # V3.9.1：SIL_EDGE 下把控制帧参与度交给评估裁决（0 帧 = 车端整场未接入，
         # 自车被看门狗刹停，评估结论不可用）。未装配边缘链路时为 None，不参与裁决。
         edge_control_frames: Optional[int] = None
@@ -804,10 +1076,10 @@ class SimulationExecutor:
                 )
         return self._evaluator.evaluate_scene(
             scene_id=context.scene.scene_id,
-            vehicle_states=context.samples,
+            vehicle_states=_ordered_samples(context.samples),
             events=events,
             collision_events=collisions,
-            ttc_samples=[],
+            ttc_samples=ttc_samples,
             min_distances=min_distances,
             speed_limit_ms=desired_speed if desired_speed > 0 else 10.0,
             scene_duration_s=context.scene.duration_seconds,
@@ -816,6 +1088,13 @@ class SimulationExecutor:
             max_speed_deviation_ms=float(max_dev) if max_dev is not None else None,
             desired_speed_ms=desired_speed if desired_speed > 0 else None,
             edge_control_frames=edge_control_frames,
+            # V3.11.0：三组拆分指标与新增可选判据
+            thw_samples=thw_samples,
+            tracking_samples=tracking_samples,
+            twin_samples=twin_samples,
+            min_thw_s=_criteria_float(criteria.get("min_thw_s")),
+            max_tracking_error_m=_criteria_float(criteria.get("max_tracking_error_m")),
+            max_twin_pose_error_m=_criteria_float(criteria.get("max_twin_pose_error_m")),
         )
 
     def _write_artifacts(
@@ -868,6 +1147,31 @@ class SimulationExecutor:
             ),
         ]
         return artifacts
+
+    def _write_replay_bundle(
+        self, context: _RunContext, evaluation: Optional[dict[str, Any]]
+    ) -> list[ArtifactResult]:
+        """写自包含回放包（V3.11.0；manifest + 逐 tick 时钟日志）。"""
+        record = context.record
+        manager = ArtifactManager(
+            self._settings.cloud,
+            artifacts_dir=self._adapter.artifacts_dir,
+            bucket=self._adapter.artifact_bucket,
+            sim_id=record.sim_id,
+            scene_id=record.scene_id,
+        )
+        with self._lock:
+            endpoint = self._assigned_endpoints.get(record.instance_id)
+        builder = ReplayBundleBuilder(self._settings, self._adapter)
+        return builder.build(
+            manager,
+            record=self._store.get(record.instance_id) or record,
+            scene=context.scene,
+            clock_ticks=context.clock_ticks,
+            evaluation=evaluation,
+            record_stats=context.record_stats,
+            endpoint=endpoint,
+        )
 
     def _publish(
         self,
@@ -965,6 +1269,12 @@ class SimulationExecutor:
                     "total_time_s": round(float(record.total_time_s or 0.0), 3),
                     "progress_percent": round(float(record.progress_percent or 0.0), 3),
                     "grade": evaluation.get("grade", ""),
+                    # V3.11.0 三组拆分指标（无数据时不写入，旧版平台兼容）
+                    **{
+                        key: evaluation[key]
+                        for key in ("safety_rules", "tracking_control", "vil_consistency")
+                        if key in evaluation
+                    },
                 },
                 artifacts=result.get("artifacts") or [],
                 provider="carla",
@@ -992,11 +1302,18 @@ class SimulationExecutor:
 
     # ── 回调/看门狗 ─────────────────────────────────────────────────────────
 
-    def _on_state_change(self, snapshot: SceneStateSnapshot) -> None:
-        """状态跃迁落库（运行器持锁回调，不能回查运行器状态）。"""
+    def _on_state_change(
+        self, snapshot: SceneStateSnapshot, instance_id: Optional[str] = None
+    ) -> None:
+        """状态跃迁落库（运行器持锁回调，不能回查运行器状态）。
+
+        V3.11.0：``instance_id`` 由装配闭包绑定（同场景多实例并行时不再按
+        scene_id 反查）；None 时回退旧注册表（兼容直接调用）。
+        """
         raw = snapshot.status.value.upper()
         with self._lock:
-            instance_id = self._scene_instances.get(snapshot.scene_id)
+            if instance_id is None:
+                instance_id = self._scene_instances.get(snapshot.scene_id)
             if instance_id is None or instance_id in self._stop_reasons:
                 return
         record = self._store.get(instance_id)
@@ -1010,6 +1327,7 @@ class SimulationExecutor:
             progress_percent=round(snapshot.progress * 100.0, 3),
             current_time_s=round(snapshot.elapsed_seconds, 3),
             message=message,
+            phase=_phase_of(raw, record.phase),
         )
 
     def _persist_progress(self, context: _RunContext) -> None:
@@ -1035,8 +1353,20 @@ class SimulationExecutor:
                 1 for event in events if getattr(event, "event_type", "") == "lane_invasion"
             ),
         }
+        # V3.11.0：显式 phase 随进度透出（低磁盘停录 → DEGRADED）
+        phase = _phase_of(snapshot.status.value.upper(), "")
+        if context.recording_stopped == "low_disk" and phase == "RUNNING":
+            phase = "DEGRADED"
+        fields["phase"] = phase
         ego = _runner_ego_state(runner)
         if ego:
+            # V3.11.0：进度快照打标仿真时钟与 run_id（平台/回放包对齐用）
+            clock = getattr(runner, "sim_clock", None)
+            if isinstance(clock, tuple) and len(clock) == 2:
+                ego["sim_time"] = float(clock[0])
+                ego["step_id"] = int(clock[1])
+            if context.record.run_id:
+                ego["run_id"] = context.record.run_id
             fields["ego_state"] = ego
         # 参与者数量以运行器实时快照为准（已生成参与者 + 自车）：场景装配后
         # 参与者可能动态生成/销毁，创建时写入的声明数会过期甚至停在 0，
@@ -1077,6 +1407,11 @@ class SimulationExecutor:
                 self._fail_instance(instance_id, "watchdog_timeout")
                 with self._lock:
                     self._deadlines.pop(instance_id, None)
+            # V3.11.0：回收心跳超时的僵尸租约（幂等清理，不阻断看门狗）
+            try:
+                self._reclaim_stale_leases()
+            except Exception as exc:  # noqa: BLE001  回收失败不影响看门狗
+                logger.warning(f"Stale lease reclaim failed: {exc}")
             if now - self._last_retention_sweep >= _RETENTION_SWEEP_INTERVAL_S:
                 self._last_retention_sweep = now
                 try:
@@ -1088,6 +1423,34 @@ class SimulationExecutor:
                 except Exception as exc:  # noqa: BLE001  清理失败不影响看门狗
                     logger.warning(f"Artifact retention sweep failed: {exc}")
             time.sleep(0.5)
+
+    def _reclaim_stale_leases(self) -> None:
+        """回收 stale 引擎租约（V3.11.0）：停运行器 + 落 FAILED + 强制归还端点。
+
+        存活运行器由 ``_renew_lease`` 持续续租不会变 stale；变 stale 即僵尸
+        持有者（线程已死/心跳断流）。全链路幂等：终态实例不重复落库，
+        ``force_release`` 对无运行器/无租约的实例同样安全。
+        """
+        getter = getattr(self._plane, "stale_instance_ids", None)
+        if not callable(getter):
+            return
+        try:
+            stale_ids = list(getter())
+        except Exception as exc:  # noqa: BLE001  读不到租约不阻断看门狗
+            logger.debug(f"Stale lease query failed: {exc}")
+            return
+        for instance_id in stale_ids:
+            logger.warning(f"Reclaiming stale engine lease: instance={instance_id}")
+            self._interrupt(instance_id, "lease_expired")
+            self._fail_instance(instance_id, "lease_expired")
+            force_release = getattr(self._plane, "force_release", None)
+            if callable(force_release):
+                try:
+                    force_release(instance_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"Force release failed for {instance_id}: {exc}")
+            with self._lock:
+                self._deadlines.pop(instance_id, None)
 
     # ── 传感器录制与上传 ─────────────────────────────────────────────────────
 
@@ -1191,6 +1554,11 @@ class SimulationExecutor:
             f"{context.record.instance_id}"
         )
         self._close_recording(context)
+        # V3.11.0：中途停录不阻断场景，但显式降级 phase 供平台/面板感知
+        try:
+            self._store.patch(context.record.instance_id, phase="DEGRADED")
+        except Exception as exc:  # noqa: BLE001  phase 回写失败不影响停录
+            logger.debug(f"Degraded phase persist failed: {exc}")
 
     def _close_recording(self, context: _RunContext) -> Optional[RecordStats]:
         """结束录制并回写路径/字节数（幂等）。
@@ -1257,6 +1625,30 @@ class SimulationExecutor:
         if not self._adapter.upload_on_failure:
             return
         self._upload_recording(context)
+        # V3.11.0：留证据模式下同步写回放包（部分评估 + 时钟日志），
+        # 并合并进已有 result.artifacts，保证节点回传能引用到残片证据。
+        try:
+            evaluation = self._evaluate(context, completed=False)
+            replay = self._write_replay_bundle(context, evaluation.to_dict())
+            record = self._store.get(context.record.instance_id)
+            if record is not None:
+                result = dict(record.result or {"success": False})
+                merged = list(result.get("artifacts") or [])
+                merged.extend(artifact.to_public() for artifact in replay)
+                result["artifacts"] = merged
+                result["replay_manifest"] = next(
+                    (
+                        artifact.object_key
+                        for artifact in replay
+                        if artifact.name == "replay_manifest.json"
+                    ),
+                    None,
+                )
+                self._store.patch(record.instance_id, result=result)
+                # 证据合并晚于首次失败回传：补发一次带 replay 引用的结果摘要
+                self._publish_node_result(record.instance_id)
+        except Exception as exc:  # noqa: BLE001  回放包失败不阻断失败路径收尾
+            logger.warning(f"Replay bundle on failure skipped: {exc}")
 
     def _connector_for(self, record: InstanceRecord) -> Optional[CloudConnector]:
         """取（并初始化）上传连接器；未启用云端或 producer 不可用时返回 None。
@@ -1376,18 +1768,26 @@ class SimulationExecutor:
     # ── 辅助 ─────────────────────────────────────────────────────────────────
 
     def _plane_instance(self, record: InstanceRecord, scene: SceneConfig) -> Any:
-        """构造执行平面所需的实例视图（字段名与 SimInstance 对齐）。"""
+        """构造执行平面所需的实例视图（字段名与 SimInstance 对齐）。
+
+        V3.11.0：优先用 worker 池选中的端点（多引擎并行）；未选点时
+        回退全局 CARLA 配置（单引擎兼容）。
+        """
         carla = self._settings.carla
+        with self._lock:
+            endpoint = self._assigned_endpoints.get(record.instance_id)
         return SimpleNamespace(
             sim_instance_id=record.instance_id,
             sim_id=record.sim_id,
             scene_id=record.scene_id,
             vehicle_id=record.vehicle_id,
             map_id=scene.map_id,
-            carla_host=carla.host,
-            carla_rpc_port=carla.rpc_port,
-            carla_stream_port=carla.stream_port,
-            carla_tm_port=carla.tm_port,
+            carla_host=endpoint.host if endpoint is not None else carla.host,
+            carla_rpc_port=endpoint.rpc_port if endpoint is not None else carla.rpc_port,
+            carla_stream_port=(
+                endpoint.stream_port if endpoint is not None else carla.stream_port
+            ),
+            carla_tm_port=endpoint.tm_port if endpoint is not None else carla.tm_port,
         )
 
 
@@ -1459,6 +1859,32 @@ def _quality_of(record: InstanceRecord) -> Optional[str]:
     """从记录读取平台画质（create 时保存在 scene_config 外层）。"""
     value = record.scene_config.get("quality") if isinstance(record.scene_config, dict) else None
     return str(value) if value else None
+
+
+def _requested_map_id(record: InstanceRecord) -> str:
+    """平台声明的地图 ID（选点亲和用；缺失返回空串，V3.11.0）。"""
+    config = record.scene_config if isinstance(record.scene_config, dict) else {}
+    map_section = config.get("map")
+    if not isinstance(map_section, dict):
+        return ""
+    return str(map_section.get("map_id") or "").strip()
+
+
+def _is_busy_error(exc: Exception) -> bool:
+    """是否端点占用类执行面不可用（可重排队；其余装配失败不可，V3.11.0）。"""
+    text = str(exc)
+    return "is occupied by instance" in text or "already holds engine" in text
+
+
+def _phase_of(carla_status: str, current_phase: str) -> str:
+    """由 CARLA 状态推导显式 phase（V3.11.0；DEGRADED 不被常规 RUNNING 覆盖）。"""
+    if carla_status == "PAUSED":
+        return "PAUSED"
+    if carla_status in {"FAILED", "ERROR"}:
+        return "ERROR"
+    if current_phase == "DEGRADED":
+        return "DEGRADED"
+    return "RUNNING"
 
 
 def _runner_alive(runner: Any) -> bool:

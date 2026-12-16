@@ -46,6 +46,8 @@ class CarlaRosBridge:
         self._converter = SensorDataConverter()
         self._node: Any = None
         self._publishers: dict[SensorType, Any] = {}
+        # V3.11.0：/clock 仿真时钟发布器（rosgraph_msgs/Clock，独立于传感器字典）
+        self._clock_pub: Any = None
         self._initialized: bool = False
         self._lock: threading.Lock = threading.Lock()
         self._msg_count: dict[str, int] = {}
@@ -107,6 +109,23 @@ class CarlaRosBridge:
                 self._msg_count[sim_topic] = 0
                 logger.info(f"Publisher created: {sim_topic} ({msg_cls.__name__})")
 
+            # V3.11.0：/clock 仿真时钟（ROS use_sim_time 节点的单一时钟源）。
+            # RELIABLE + KEEP_LAST(1)：时钟不允许丢包，只保留最新值；
+            # rosgraph_msgs 不可用时降级跳过（不影响传感器出口）。
+            try:
+                from rosgraph_msgs.msg import Clock  # noqa: PLC0415
+
+                clock_qos = QoSProfile(
+                    history=HistoryPolicy.KEEP_LAST,
+                    depth=1,
+                    reliability=ReliabilityPolicy.RELIABLE,
+                )
+                self._clock_pub = self._node.create_publisher(Clock, "/clock", clock_qos)
+                self._msg_count["/clock"] = 0
+                logger.info("Publisher created: /clock (Clock, sim_time)")
+            except ImportError:
+                logger.warning("rosgraph_msgs unavailable, skip /clock publisher")
+
             self._initialized = True
             logger.info(f"CarlaRosBridge initialized, {len(self._publishers)} publishers")
 
@@ -167,6 +186,26 @@ class CarlaRosBridge:
         except Exception as exc:
             raise SensorSimulationError("imu", "publish", str(exc)) from exc
 
+    def publish_clock(self, sim_time: float) -> None:
+        """发布仿真时钟到 /clock（V3.11.0，tick 循环经 clock_hook 每 tick 调用）。
+
+        未初始化/无 /clock 发布器时静默跳过（时钟出口失败不阻断仿真）。
+        """
+        if not self._initialized or self._clock_pub is None:
+            return
+        try:
+            from rosgraph_msgs.msg import Clock  # noqa: PLC0415
+            from rclpy.time import Time  # noqa: PLC0415
+
+            msg = Clock()
+            seconds = max(0.0, float(sim_time))
+            sec = int(seconds)
+            msg.clock = Time(seconds=sec, nanoseconds=int((seconds - sec) * 1e9)).to_msg()
+            self._clock_pub.publish(msg)
+            self._msg_count["/clock"] = self._msg_count.get("/clock", 0) + 1
+        except Exception as exc:  # noqa: BLE001  时钟发布失败不阻断仿真
+            logger.debug(f"publish_clock failed: {exc}")
+
     def publish_odometry(
         self,
         x: float,
@@ -176,12 +215,24 @@ class CarlaRosBridge:
         vx: float,
         vy: float,
         wz: float,
+        sim_time: Optional[float] = None,
     ) -> None:
-        """发布里程计到 /carla/odometry（文档 §6.3.1，50Hz）。"""
+        """发布里程计到 /carla/odometry（文档 §6.3.1，50Hz）。
+
+        V3.11.0：``sim_time`` 非空时 header.stamp 用仿真时钟（与 /clock 同源），
+        缺省保持存量行为。
+        """
         self._ensure_ready()
         try:
+            stamp = None
+            if sim_time is not None:
+                from rclpy.time import Time  # noqa: PLC0415
+
+                seconds = max(0.0, float(sim_time))
+                sec = int(seconds)
+                stamp = Time(seconds=sec, nanoseconds=int((seconds - sec) * 1e9)).to_msg()
             msg = self._converter.vehicle_state_to_odometry(
-                x=x, y=y, z=z, yaw_rad=yaw_rad, vx=vx, vy=vy, wz=wz
+                x=x, y=y, z=z, yaw_rad=yaw_rad, vx=vx, vy=vy, wz=wz, timestamp=stamp
             )
             pub = self._publishers.get(SensorType.ODOMETRY)
             if pub:
@@ -212,6 +263,7 @@ class CarlaRosBridge:
         self._initialized = False
         self._node = None
         self._publishers.clear()
+        self._clock_pub = None
         logger.info(
             "CarlaRosBridge shutdown. Message counts: "
             + ", ".join(f"{t}={c}" for t, c in self._msg_count.items())

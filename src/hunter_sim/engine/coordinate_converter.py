@@ -36,6 +36,7 @@ class CalibrationParams(BaseModel):
         y0: 实车启动点在 CARLA 地图坐标系中的 Y 坐标（米）。
         yaw0: 实车启动时车头朝向在 CARLA 地图坐标系中的航向角（弧度）。
         z_source: 高度来源，"map" 表示由地图路面决定。
+        calib_version: 标定版本标识（V3.11.0，空串=未启用版本校验，兼容旧标定文件）。
     """
 
     x0: float = Field(0.0, description="初始 X 偏移 (CARLA 地图坐标，米)")
@@ -43,6 +44,7 @@ class CalibrationParams(BaseModel):
     yaw0: float = Field(0.0, description="初始航向角 (弧度)")
     z_source: str = Field("map", pattern="^(map|fixed)$", description="高度来源")
     fixed_z: float = Field(0.0, description="固定高度（仅 z_source='fixed' 时有效）")
+    calib_version: str = Field("", max_length=128, description="标定版本（空=未启用版本校验）")
 
 
 class CoordinateTransformer:

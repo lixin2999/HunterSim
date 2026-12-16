@@ -5596,3 +5596,80 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `docs/真 SIL 全栈闭环（接入 HunterEdge）.md`：补「第四轮联调的收口（V3.10.5）」小节。
 - `.env.example`：补 V3.10.5 固定消费组与建图轮减载说明（保持极简模板 <100 行）。
 - `pyproject.toml`：`version` 3.10.4 → **3.10.5**。
+
+---
+
+## V3.11.0 — SIL/VIL 三端统一闭环：统一时钟 + 确定性复现 + VIL 双向约束 + 评估拆分 + 多引擎并行 + 自包含回放包
+
+**发布日期**：2026-12-16
+**版本定位**：功能新增（minor）。对齐 HunterCore V1.29.0 契约（`carla_vil_constraint.schema.json` 1.0.0、`carla_vil_state` safety/calib_version 扩展、`carla_sensor_data` 信封 sim_ts/step_id/run_id）与 HunterEdge V0.4.0（sil_bridge V0.2.0、vil_guard_agent V0.1.0、safety_guard V0.1.19）。`deterministic_straight`/TM 脚本基线保留不动。
+
+### 根因 / 背景（本轮补齐的缺口）
+
+| 缺口 | 后果 |
+|------|------|
+| 控制帧无 `sim_ts/step_id`，ROS stamp 用墙钟 | 看门狗/评估/虚实对齐全部基于墙钟，仿真时间加速/暂停/多实例时无法对齐 |
+| 评估器 `ttc_samples=[]` 硬编码，无 THW/跟踪误差/虚实一致性 | 安全与跟踪质量不可评，`passed=True` 缺乏多维证据 |
+| VIL 纯上行单向，无下行；车端 safety_guard 无虚拟输入 | 仿真无法向实车注入虚拟限速/危险区，VIL 只能「看」不能「干预」 |
+| 无种子/状态重置；标定无版本 | 同场景两次结果不同；标定不一致时静默执行，虚实偏差无法归因 |
+| executor 单 worker 串行，EnginePool 多端点能力闲置 | 多 CARLA 进程部署后仍只能排队单跑 |
+| 无自包含回放包 | 复盘需东拼西凑产物，缺配置/时钟/种子快照无法复现 |
+
+### 变更
+
+**A. 统一时钟契约**
+1. `cloud/edge_link.py`：`EdgeControl` 增 `sim_ts/step_id`（可选，旧车端兼容）；`_handle_control` 解析新字段；boot 会话信封 meta 增 `sim_ts/step_id/run_id/calib_version/seed`；`_publish_ego_state` 信封同步打标；看门狗在墙钟判据上叠加 **sim-time 滞后判据**（控制帧 sim_ts 落后当前 sim_time 超阈值 → stale 刹停）。
+2. `scene_runner/scene_runner_service.py`：hook 签名扩展为 `control_driver(delta_seconds, sim_time, step_id)` / `pose_driver(delta_seconds, sim_time, step_id)`（inspect 签名探测，单参旧 hook 向后兼容）；新增 `clock_hook` 每 tick 广播 `(sim_time, step_id)`。
+3. `sensor_sim/carla_ros_bridge.py`：启用时发布 `/clock`（rosgraph_msgs/Clock，sim_time），ROS 消息 stamp 改用 sim_time；`vil_mapper/frame_aligner.py` 对齐基准从 `time.time()` 切换为 sim_time（保留墙钟偏置诊断）。
+4. `platform_adapter/executor.py`：样本与进度落库（0.5s）打标 `sim_time/step_id/run_id`；评估输入按 sim_time 排序去重。
+
+**B. 确定性与状态隔离**
+1. `scene_runner/builtin_scenario.py`：`load_scene` 接受 `seed`（缺省由 scene_id+case_key 派生），`random.seed`/`numpy.random.seed`/TM `set_random_seed` 三处同种子；控制器内部状态（低通滤波、事件滞回、卡滞计数）显式 reset；cleanup 幂等。
+2. executor `_run` 前置 PREPARING 阶段：清理残留动态实体（复用 runner cleanup），失败/超时走同一幂等清理路径。
+
+**C. VIL 双向闭环（下行只发约束，不发指令）**
+1. 新增 `vil_mapper/vil_constraint_publisher.py`：从场景事件/虚拟冲突区（sudden_cross、cut_in 等触发器与 TTC/THW 越限）按安全等级生成 `speed_limit`/`danger_zone` 约束，10Hz latest-wins 发 `carla.{sim_id}.vil_constraint`（带 sim_ts/step_id/calib_version/ttl_ms，schema 对齐契约 1.0.0）。
+2. `platform_adapter/vil.py`：`VILSettings` 新增 `constraint_enabled=False`（默认关）/`constraint_hz=10`/`constraint_ttl_ms=1000`（`VIL_CONSTRAINT_*` 可覆盖）；`step()` 随 tick 评估发布；`stats` 增 `constraints_published/active_level`。
+3. 上行：`vil_state` 消费解析新增 `safety` 段（state/virtual_constraint_active/estop/intervention/source_timestamp）与 `calibration.calib_version`，透传到实例视图与一致性评估。
+
+**D. 标定版本阻断校验**
+1. `vil_mapper/calibration_manager.py` + `engine/coordinate_converter.py`：`CalibrationParams` 增 `calib_version`；`platform_adapter/scene_mapper.py map_calibration` 透传。
+2. `VILRuntime.start()` / `EdgeLinkRuntime.start()`：会话标定版本与平台下发 `calib_version` 不一致 → 抛 `CalibrationMismatchError`，实例直接 FAILED（原因 `calibration_mismatch`），不静默执行。
+
+**E. 评估体系拆分（`eval_service/evaluation_engine.py`）**
+1. 新增三组指标 dataclass：`SafetyRuleMetrics`（min_ttc_s/min_thw_s/collision/near_miss/lane/red_light 违规）、`TrackingControlMetrics`（横向/纵向跟踪误差、jerk、执行器饱和占比）、`VILConsistencyMetrics`（孪生体 vs 实车位姿/速度偏差 RMS/max、约束触发时机偏差）；每项带 `truth_source: sim_ground_truth|vehicle_localization`。
+2. `executor._evaluate`：`ttc_samples` 改从场景 metrics 同源导出（builtin_scenario 新增 `time_to_collision_s/time_headway_s` 导出列表）；跟踪误差以场景参考轨迹为真值；VIL 一致性用 vil_state 原始帧 vs CARLA ego 按 sim_time 线性插值对齐。
+3. `eval.json`/`sim_metrics`/结果体增 `safety_rules`/`tracking_control`/`vil_consistency` 三段与 truth_source；等级判定沿用 success_criteria，新增可选键 `min_thw_s`、`max_tracking_error_m`、`max_twin_pose_error_m`。
+
+**F. 多引擎并行与显式状态机**
+1. `platform_adapter/executor.py`：单 worker 改 worker 池（`EXECUTION_MAX_WORKERS`，默认=端点数）；任务出队先经 `EnginePool.pick_free_endpoint(candidates, prefer_map_id)` 选点，无空闲端点 → 重排队（指数退避）而非 `EngineUnavailable` 失败；运行中周期 `renew()` 续租，看门狗回收 stale 租约并幂等清理。
+2. 实例 record 增 `phase` 字段（PREPARING/RUNNING/PAUSED/DEGRADED/CLEANUP/ERROR），状态变更与进度落库透出；单世界 scene_id 幂等改为「同 scene_id 同配置合并、不同 run 允许并行」（suite run 显式带 case_key 区分）。
+3. `engine/carla_mailbox.py` busy 语义保留（单端点单 owner 不变），并行发生在端点之间。
+
+**G. 自包含回放包**
+1. 新增 `platform_adapter/replay_bundle.py`：终态打包 `replay_manifest.json`（run_id、配置快照、calib_version、seed、引擎端点、版本四元组）、`clock_log.jsonl`（每 tick sim_time/step_id/墙钟）、`events.jsonl`、`eval.json`、`mapping.json`、mcap/rosbag 引用清单 → ArtifactManager 上传 + 结果体 `replay_bundle` 引用。
+
+### 验证
+
+- 全量 `pytest -q`：**2014 passed**，行覆盖 **84.72%**（门禁 fail_under=80）；`flake8 src tests`、`mypy src/hunter_sim`（strict）全绿。
+- 新增专项守卫：edge_link 时钟字段与 sim-time 看门狗、hook 签名兼容、同 seed 两次轨迹哈希一致、vil_constraint 发布与 schema 校验、calib 阻断（calibration_mismatch）、评估三组指标与插值对齐、worker 池并行/重排队/租约回收、回放包完整性。
+- 契约对齐：HunterCore `scripts/verify_data_layer.py` 36 项全过（含新 topic/schema/consumer-groups/DDL）。
+
+### 分发
+
+镜像 tag `hunter-sim:3.11.0`；`pyproject.toml` 版本 `3.11.0`。
+
+### 向后兼容与行为变化
+
+- **默认行为不变**：VIL 下行约束默认关（`VIL_CONSTRAINT_ENABLED=false`），需平台/配置显式开启；未开启时不发布 `vil_constraint`，存量链路零影响。
+- hook 单参签名向后兼容；`EdgeControl.sim_ts/step_id` 可选，旧车端帧仍可消费（看门狗退回墙钟判据）。
+- success_criteria 新键全部可选；未下发时评估口径与 V3.10.5 一致。
+- **行为变化**：多端点配置（`EXECUTION_ENGINE_ENDPOINTS`）下由串行改并行（`EXECUTION_MAX_WORKERS` 默认=端点数）；单端点部署行为不变。标定版本不一致由静默执行改为 FAILED（`calibration_mismatch`）——这是有意的阻断，现场需保证平台下发与会话标定版本一致。
+
+### 文档同步明细
+
+- `README.md`：当前版本 → 3.11.0；数据面契约表补 `vil_constraint` 发布行；配置表补 `EXECUTION_MAX_WORKERS`/`VIL_CONSTRAINT_*`；门禁基线 → 2014 passed / 84.72%；容量边界改多端点并行口径。
+- `user_manual.md`：版本头 → V3.11.0；新增 §5.14 统一时钟与确定性、§5.15 VIL 下行虚拟约束、§5.16 多引擎并行与回放包；§12 迁移表更新多引擎口径。
+- `deployment_and_operations.md`：版本头 → V3.11.0；新增 `### V3.10.5 → V3.11.0` 升级章节（多端点配置/约束开关/标定阻断/验收/回滚）。
+- `docs/单机部署指南.md`：版本头 → V3.11.0；故障速查表新增 calibration_mismatch、约束超时 fail-open、busy 重排队三行。
+- `pyproject.toml`：`version` 3.10.5 → **3.11.0**。

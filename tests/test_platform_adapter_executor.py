@@ -66,7 +66,7 @@ class _FakeRunner:
         self.on_state_change: Any = None
         self.hooks: dict[str, Any] = {}
 
-    def load_scene(self, scene: Any) -> None:
+    def load_scene(self, scene: Any, **_kwargs: Any) -> None:
         self.scene = scene
 
     def start(self) -> None:
@@ -268,6 +268,8 @@ class TestExecution:
             "eval.json",
             "events.jsonl",
             "run.log",
+            "replay_manifest.json",
+            "clock_log.jsonl",
         ]
 
         assert runner.started is True
@@ -393,12 +395,14 @@ class TestExecution:
         assert metrics["type"] == "sim_metrics"
         assert metrics["payload"]["passed"] is True
 
-        assert len(producer.artifacts) == 4
+        assert len(producer.artifacts) == 6
         assert {item["name"] for item in producer.artifacts} == {
             "mapping.json",
             "eval.json",
             "events.jsonl",
             "run.log",
+            "replay_manifest.json",
+            "clock_log.jsonl",
         }
         for item in producer.artifacts:
             assert item["bucket"] == "hunter-raw-data"

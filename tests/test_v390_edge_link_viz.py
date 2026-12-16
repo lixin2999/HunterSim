@@ -64,6 +64,9 @@ _SUMMARY_KEYS = {
     "watchdog_ms",
     "control_age_ms",
     "control_hz",
+    # V3.11.0 统一时钟契约：仿真时钟随精简段上报（车端/平台对齐诊断）
+    "sim_time",
+    "step_id",
     "sensor_hz",
     "send_errors",
     "uptime_s",

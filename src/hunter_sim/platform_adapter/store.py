@@ -53,7 +53,12 @@ CREATE TABLE IF NOT EXISTS instances (
     updated_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL,
-    watchdog_deadline REAL NOT NULL DEFAULT 0
+    watchdog_deadline REAL NOT NULL DEFAULT 0,
+    run_id TEXT NOT NULL DEFAULT '',
+    seed INTEGER,
+    calib_version TEXT NOT NULL DEFAULT '',
+    phase TEXT NOT NULL DEFAULT '',
+    case_key TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_instances_scene ON instances(scene_id);
 CREATE INDEX IF NOT EXISTS idx_instances_sim ON instances(sim_id);
@@ -85,6 +90,11 @@ _UPDATABLE = (
     "started_at",
     "finished_at",
     "watchdog_deadline",
+    "run_id",
+    "seed",
+    "calib_version",
+    "phase",
+    "case_key",
 )
 
 
@@ -152,8 +162,10 @@ class InstanceStore:
                     total_time_s, actors_count, collisions, lane_invasions, ego_state,
                     scene_config, vil_config, result, recording_path, recording_bytes,
                     recording_active,
-                    revision, created_at, updated_at, started_at, finished_at, watchdog_deadline
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    revision, created_at, updated_at, started_at, finished_at, watchdog_deadline,
+                    run_id, seed, calib_version, phase, case_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.instance_id,
@@ -184,6 +196,11 @@ class InstanceStore:
                     record.started_at,
                     record.finished_at,
                     record.watchdog_deadline,
+                    record.run_id,
+                    record.seed,
+                    record.calib_version,
+                    record.phase,
+                    record.case_key,
                 ),
             )
             self._connection().commit()
@@ -322,6 +339,12 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("recording_path", "TEXT NOT NULL DEFAULT ''"),
     ("recording_bytes", "INTEGER NOT NULL DEFAULT 0"),
     ("recording_active", "INTEGER NOT NULL DEFAULT 0"),
+    # V3.11.0：批量执行/确定性/标定/阶段契约列
+    ("run_id", "TEXT NOT NULL DEFAULT ''"),
+    ("seed", "INTEGER"),
+    ("calib_version", "TEXT NOT NULL DEFAULT ''"),
+    ("phase", "TEXT NOT NULL DEFAULT ''"),
+    ("case_key", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -383,6 +406,17 @@ def _row_to_record(row: sqlite3.Row) -> InstanceRecord:
         started_at=float(row["started_at"]) if row["started_at"] is not None else None,
         finished_at=float(row["finished_at"]) if row["finished_at"] is not None else None,
         watchdog_deadline=float(row["watchdog_deadline"] or 0.0),
+        run_id=str(row["run_id"] or "") if "run_id" in row.keys() else "",
+        seed=(
+            int(row["seed"])
+            if "seed" in row.keys() and row["seed"] is not None
+            else None
+        ),
+        calib_version=(
+            str(row["calib_version"] or "") if "calib_version" in row.keys() else ""
+        ),
+        phase=str(row["phase"] or "") if "phase" in row.keys() else "",
+        case_key=str(row["case_key"] or "") if "case_key" in row.keys() else "",
     )
 
 

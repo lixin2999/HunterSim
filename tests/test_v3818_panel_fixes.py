@@ -433,7 +433,7 @@ class _SnapshotRunner:
         self.hooks: dict[str, Any] = {}
         self.detected_events = [_collision_event()]
 
-    def load_scene(self, scene: Any) -> None:
+    def load_scene(self, scene: Any, **_kwargs: Any) -> None:
         self.scene = scene
 
     def start(self) -> None:

@@ -54,6 +54,7 @@ from hunter_sim.cloud.kafka_security import (
 from hunter_sim.common.exceptions import KafkaConnectionError
 from hunter_sim.common.models import EdgeLinkSettings, HunterSimSettings
 from hunter_sim.common.utils import get_logger
+from hunter_sim.vil_mapper.calibration_manager import ensure_calib_version
 
 logger = get_logger(__name__)
 
@@ -103,6 +104,8 @@ class EdgeControl:
         fatal: V3.9.2 首帧控制超时（会话已建立但整场无 ``/cmd_vel``），
             调用方应**结束场景**而非零速跑满时长（否则空跑满时长再判 fail）。
         reason: ``fatal=True`` 时的失败原因（透传给场景失败描述）。
+        sim_ts: 控制帧绑定的 CARLA 仿真时间（V3.11.0；旧版车端无此字段为 None）。
+        step_id: 控制帧绑定的同步步进序号（V3.11.0）。
     """
 
     linear_x: float
@@ -110,6 +113,8 @@ class EdgeControl:
     stale: bool = False
     fatal: bool = False
     reason: str = ""
+    sim_ts: Optional[float] = None
+    step_id: Optional[int] = None
 
 
 class EdgeLinkRuntime:
@@ -127,6 +132,9 @@ class EdgeLinkRuntime:
         admin_factory: 可选 Admin 工厂（单测注入），``() -> admin``；仅用于
             Topic 自检/补建。注入 producer/consumer 工厂时不做自检（连接由
             调用方托管）。
+        run_id: 平台批量执行 run ID（V3.11.0，boot 会话帧透传给车端）。
+        calib_version: 平台下发的标定版本（V3.11.0，boot 会话帧透传）。
+        seed: 确定性随机种子（V3.11.0，boot 会话帧透传，供车端复现）。
     """
 
     def __init__(
@@ -140,11 +148,19 @@ class EdgeLinkRuntime:
         producer_factory: Optional[ProducerFactory] = None,
         consumer_factory: Optional[ConsumerFactory] = None,
         admin_factory: Optional[AdminFactory] = None,
+        run_id: str = "",
+        calib_version: str = "",
+        seed: Optional[int] = None,
     ) -> None:
         self._settings = settings
         self._sim_id = sim_id
         self._scene_id = scene_id
         self._map_id = map_id
+        self._run_id = run_id
+        self._calib_version = calib_version
+        # V3.11.0：会话标定版本（场景/平台经 edge_config 下发，缺失为空串不启用校验）
+        self._session_calib_version = str((edge_config or {}).get("calib_version") or "")
+        self._seed = seed
         self._runner_provider = runner_provider
         self._producer_factory = producer_factory
         self._consumer_factory = consumer_factory
@@ -165,6 +181,9 @@ class EdgeLinkRuntime:
         self._last_control_recv_ts: Optional[float] = None
         self._last_control_wall_ts_ns: Optional[int] = None
         self._last_control_seq: Optional[int] = None
+        # V3.11.0 统一时钟契约：控制帧绑定的仿真时钟（旧版车端无字段时保持 None）
+        self._last_control_sim_ts: Optional[float] = None
+        self._last_control_step_id: Optional[int] = None
         self._control_count = 0
         self._control_errors = 0
         self._control_age_s = 0.0
@@ -195,6 +214,10 @@ class EdgeLinkRuntime:
         self._bound_ego: Any = None
         self._steps = 0
         self._start_ts = time.time()
+        # V3.11.0：当前仿真时钟（tick 循环经 step() 广播；未就绪为 None）
+        self._sim_time: Optional[float] = None
+        self._step_id: Optional[int] = None
+        self._sim_lag_tripped = False
 
     # ── 配置 ────────────────────────────────────────────────────────────────
 
@@ -259,6 +282,8 @@ class EdgeLinkRuntime:
         Raises:
             KafkaConnectionError: sim_id 缺失 / Kafka 不可达 / 构建失败（快速失败，
                 由 executor 捕获并将实例标记 failed，不静默回退脚本自车）。
+            CalibrationMismatchError: 平台下发 calib_version 与会话标定版本
+                不一致（V3.11.0 阻断校验，实例直接 FAILED）。
         """
         with self._lock:
             if self._producer is not None:
@@ -268,6 +293,12 @@ class EdgeLinkRuntime:
                     self._settings.kafka.bootstrap_servers,
                     "EdgeLink 需要 sim_id 渲染 carla.{sim_id}.edge_* Topic，当前为空",
                 )
+            # V3.11.0：标定版本阻断校验（任一侧为空则兼容放行）
+            ensure_calib_version(
+                self._calib_version,
+                self._session_calib_version,
+                session=f"edge_link sim_id={self._sim_id}",
+            )
             bootstrap = self._settings.kafka.bootstrap_servers
             # V3.9.1：Topic 自检/补建（broker auto.create 关闭时必须预创建）。
             # 只用真实连接路径时执行；单测注入生产者/消费者工厂视为连接已托管。
@@ -325,10 +356,11 @@ class EdgeLinkRuntime:
 
     def stop(self, timeout_s: float = 3.0) -> None:
         """发送会话 stop 帧、停止消费线程并关闭连接（幂等）。"""
+        stop_envelope: Optional[dict[str, Any]] = None
         with self._lock:
             if not self._stop_sent and self._producer is not None:
                 try:
-                    self._send_session("stop")
+                    stop_envelope = self._build_session_envelope_locked("stop")
                 except Exception as exc:  # noqa: BLE001  stop 帧失败不阻断回收
                     logger.debug(f"EdgeLink stop frame failed: {exc}")
                 self._stop_sent = True
@@ -340,6 +372,17 @@ class EdgeLinkRuntime:
             self._producer = None
             self._consumer_thread = None
             self._bound_ego = None
+        # V3.9.3：stop 帧在锁外发送（produce/flush 不得持锁阻塞消费线程）
+        if stop_envelope is not None and producer is not None:
+            try:
+                self._send(stop_envelope, producer=producer)
+                logger.info(
+                    "EdgeLink session stop: sim_id=%s scene=%s",
+                    self._sim_id,
+                    self._scene_id,
+                )
+            except Exception as exc:  # noqa: BLE001  stop 帧失败不阻断回收
+                logger.debug(f"EdgeLink stop frame failed: {exc}")
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout_s)
         if consumer is not None:
@@ -388,6 +431,11 @@ class EdgeLinkRuntime:
             "enable_auto_commit": True,
             "value_deserializer": lambda v: v,
             "consumer_timeout_ms": 1000,
+            # V3.9.3：控制下行要求低延迟——压缩 broker 最长等待与单批条数，
+            # 避免 fetch_max_wait_ms（默认 500ms）叠加看门狗阈值造成误刹。
+            "fetch_max_wait_ms": 50,
+            "fetch_min_bytes": 1,
+            "max_poll_records": 100,
             **self._security_kwargs,
         }
         return KafkaConsumer(self.control_topic, **kwargs)
@@ -512,23 +560,44 @@ class EdgeLinkRuntime:
 
     # ── 每 tick 调用（control_driver hook）────────────────────────────────────
 
-    def step(self, delta_seconds: float) -> Optional[EdgeControl]:
-        """取最新控制指令 + 看门狗判定，并馈送 ego_state（tick 线程调用）。
+    def step(
+        self,
+        delta_seconds: float,
+        sim_time: Optional[float] = None,
+        step_id: Optional[int] = None,
+    ) -> Optional[EdgeControl]:
+        """取最新控制指令 + 看门狗判定（tick 线程调用）。
+
+        V3.11.0：``sim_time``/``step_id`` 为统一时钟契约入参（旧单参调用兼容），
+        用于信封打标与 sim-time 滞后看门狗。
+
+        V3.9.3：Kafka 上行（boot 会话帧 / ego_state 真值）一律移出 ``_lock`` 后发送。
+        原实现在持锁状态下走 ``producer.send``（元数据未就绪/缓冲压力时最多阻塞
+        ``max_block_ms``=1s），会饿死控制消费线程的 ``_handle_control`` →
+        面板「控制延迟 1088ms」超看门狗阈值、看门狗误刹自车。
 
         Returns:
             当前控制指令；看门狗/等待态返回 ``EdgeControl(0, 0, stale=True)``，
             调用方应零速刹停保持。自车未绑定（场景未就绪）时返回 None。
         """
+        session_envelope: Optional[dict[str, Any]] = None
+        session_announce = False
+        result: Optional[EdgeControl]
         with self._lock:
             self._steps += 1
             now = time.time()
+            if sim_time is not None:
+                self._sim_time = float(sim_time)
+            if step_id is not None:
+                self._step_id = int(step_id)
             if self._first_step_ts is None:
                 self._first_step_ts = now
             self._bind_locked()
             if self._bound_ego is None:
                 return None
             if not self._boot_sent:
-                self._send_session("boot")
+                session_envelope = self._build_session_envelope_locked("boot")
+                session_announce = True
                 self._boot_sent = True
                 self._last_boot_ts = now
             elif self._boot_resend_due(now):
@@ -536,17 +605,16 @@ class EdgeLinkRuntime:
                 # 的 Topic），而 boot 帧只发一次 → 车端 SessionState 永不 active，
                 # 整场零控制。首帧控制到达前按 _BOOT_RESEND_INTERVAL_S 重发；
                 # 车端对同 sim_id 的重复 boot 幂等（不重置看门狗与计数）。
-                self._send_session("boot", announce=False)
+                session_envelope = self._build_session_envelope_locked("boot")
                 self._boot_resends += 1
                 self._last_boot_ts = now
-            self._publish_ego_state()
             watchdog_s = self._edge_settings.watchdog_ms / 1000.0
             if self._last_control_recv_ts is None:
                 # 尚未收到任何控制帧：零速保持，等待车端全栈产出 /cmd_vel
                 self._waiting_first = True
                 self._interrupted = False
                 if self._first_control_timeout(now):
-                    return EdgeControl(
+                    result = EdgeControl(
                         0.0,
                         0.0,
                         stale=True,
@@ -557,15 +625,55 @@ class EdgeLinkRuntime:
                             "/cmd_vel（首帧控制超时，EDGE_LINK_FIRST_CONTROL_TIMEOUT_S）"
                         ),
                     )
-                return EdgeControl(0.0, 0.0, stale=True)
-            self._waiting_first = False
-            age = now - self._last_control_recv_ts
-            self._control_age_s = age
-            if age > watchdog_s:
-                self._interrupted = True
-                return EdgeControl(0.0, 0.0, stale=True)
-            self._interrupted = False
-            return EdgeControl(self._latest_linear_x, self._latest_angular_z, stale=False)
+                else:
+                    result = EdgeControl(0.0, 0.0, stale=True)
+            else:
+                self._waiting_first = False
+                age = now - self._last_control_recv_ts
+                self._control_age_s = age
+                # V3.11.0：墙钟断流判据之外叠加 sim-time 滞后判据（车端进程
+                # 卡死但心跳线程仍在发帧时，墙钟 age 不会超阈，仿真时钟却已停滞）
+                sim_stale = self._sim_lag_exceeded_locked()
+                if age > watchdog_s or sim_stale:
+                    self._interrupted = True
+                    self._sim_lag_tripped = sim_stale and age <= watchdog_s
+                    result = EdgeControl(0.0, 0.0, stale=True)
+                else:
+                    self._interrupted = False
+                    self._sim_lag_tripped = False
+                    result = EdgeControl(
+                        self._latest_linear_x,
+                        self._latest_angular_z,
+                        stale=False,
+                        sim_ts=self._last_control_sim_ts,
+                        step_id=self._last_control_step_id,
+                    )
+        if session_envelope is not None:
+            self._send(session_envelope)
+            if session_announce:
+                logger.info(
+                    "EdgeLink session %s: sim_id=%s scene=%s",
+                    "boot",
+                    self._sim_id,
+                    self._scene_id,
+                )
+            else:
+                logger.debug(
+                    "EdgeLink session %s resend: sim_id=%s", "boot", self._sim_id
+                )
+        self._publish_ego_state()
+        return result
+
+    def _sim_lag_exceeded_locked(self) -> bool:
+        """控制帧 sim_ts 是否落后当前 sim_time 超阈（调用方持锁，V3.11.0）。
+
+        任一仿真时钟未知（旧版车端不带 sim_ts / tick 未广播时钟）或
+        ``sim_lag_timeout_ms=0`` 时跳过判据，保持存量行为。
+        """
+        limit_ms = self._edge_settings.sim_lag_timeout_ms
+        if limit_ms <= 0 or self._sim_time is None or self._last_control_sim_ts is None:
+            return False
+        return (self._sim_time - self._last_control_sim_ts) > limit_ms / 1000.0
 
     def _first_control_timeout(self, now: float) -> bool:
         """首帧控制是否已超时（幂等，只告警一次）。
@@ -610,7 +718,8 @@ class EdgeLinkRuntime:
         if self._waiting_first:
             return ("PAUSED", "edge_control_waiting")
         if self._interrupted:
-            return ("PAUSED", "edge_control_watchdog")
+            reason = "edge_control_sim_stale" if self._sim_lag_tripped else "edge_control_watchdog"
+            return ("PAUSED", reason)
         return None
 
     # ── 传感器上行（edge_link_sink 回调，编码 worker 线程调用）─────────────────
@@ -682,35 +791,63 @@ class EdgeLinkRuntime:
             return float(default)
 
     def _publish_ego_state(self) -> None:
-        """按 ego_state_fps 馈送自车速度/横摆角速度/位姿（tick 线程，调用方持锁）。"""
+        """按 ego_state_fps 馈送自车速度/横摆角速度/位姿（tick 线程）。
+
+        V3.9.3：读 CARLA 与 Kafka ``send`` 均在锁外执行，仅计数/限频在锁内，
+        避免阻塞控制消费线程（控制延迟虚高/看门狗误刹）。
+        """
         fps = self._edge_settings.ego_state_fps
         now = time.time()
-        if _rate_limited(now, self._last_send_ts.get("ego_state", 0.0), fps):
-            return
-        state = self._read_ego_state()
+        with self._lock:
+            if self._producer is None:
+                return
+            if _rate_limited(now, self._last_send_ts.get("ego_state", 0.0), fps):
+                return
+            ego = self._bound_ego
+        state = self._read_ego_state(ego)
         if state is None:
             return
-        self._last_send_ts["ego_state"] = now
-        self._stamp_send_locked("ego_state", now)
-        seq = self._next_seq_locked()
-        self._sent_counts["ego_state"] = self._sent_counts.get("ego_state", 0) + 1
-        payload = json.dumps(state, default=str).encode("utf-8")
-        envelope = {
-            "stream": "ego_state",
-            "sim_ts": state.get("sim_ts", 0.0),
-            "wall_ts_ns": int(now * 1e9),
-            "seq": seq,
-            "meta": {"frame_id": "base_link", "encoding": "json"},
-            "payload_b64": base64.b64encode(payload).decode("ascii"),
-        }
+        with self._lock:
+            if self._producer is None:
+                return
+            self._last_send_ts["ego_state"] = now
+            self._stamp_send_locked("ego_state", now)
+            seq = self._next_seq_locked()
+            self._sent_counts["ego_state"] = self._sent_counts.get("ego_state", 0) + 1
+            # V3.11.0：信封 sim_ts 取 tick 广播的仿真时钟（旧实现恒 0.0，
+            # 车端无法据此对齐 ROS stamp）；payload 同步打标供回放/评估对齐
+            sim_ts = (
+                self._sim_time
+                if self._sim_time is not None
+                else float(state.get("sim_ts", 0.0) or 0.0)
+            )
+            state["sim_ts"] = sim_ts
+            if self._step_id is not None:
+                state["step_id"] = self._step_id
+            meta: dict[str, Any] = {"frame_id": "base_link", "encoding": "json"}
+            if self._step_id is not None:
+                meta["step_id"] = self._step_id
+            if self._run_id:
+                meta["run_id"] = self._run_id
+            if self._calib_version:
+                meta["calib_version"] = self._calib_version
+            payload = json.dumps(state, default=str).encode("utf-8")
+            envelope = {
+                "stream": "ego_state",
+                "sim_ts": sim_ts,
+                "wall_ts_ns": int(now * 1e9),
+                "seq": seq,
+                "meta": meta,
+                "payload_b64": base64.b64encode(payload).decode("ascii"),
+            }
         self._send(envelope)
 
-    def _read_ego_state(self) -> Optional[dict[str, Any]]:
+    def _read_ego_state(self, ego: Any = None) -> Optional[dict[str, Any]]:
         """读自车真值（tick 线程 = 信箱 owner，直读安全）；失败降级 None。
 
         CARLA ``get_angular_velocity`` 返回 deg/s，统一转 rad/s（ROS 口径）。
         """
-        ego = self._bound_ego
+        ego = ego if ego is not None else self._bound_ego
         if ego is None:
             return None
         try:
@@ -744,35 +881,59 @@ class EdgeLinkRuntime:
 
     # ── 会话信令 ────────────────────────────────────────────────────────────
 
-    def _send_session(self, phase: str, *, announce: bool = True) -> None:
-        """发送会话 boot/stop 帧（调用方持锁）。
+    def _build_session_envelope_locked(self, phase: str) -> dict[str, Any]:
+        """构造会话 boot/stop 信封（调用方持锁；不做 Kafka I/O）。
 
-        Args:
-            phase: ``boot`` / ``stop``。
-            announce: 是否落 INFO；重发的 boot 只留 DEBUG，避免每 2 s 刷屏。
+        V3.11.0：meta 携带仿真时钟与 run_id/calib_version/seed，车端据此
+        绑定会话、切换 sim_time  stamp 与复现确定性配置。
         """
+        sim_ts = self._sim_time if self._sim_time is not None else 0.0
         meta: dict[str, Any] = {
             "phase": phase,
             "sim_id": self._sim_id,
             "scene_id": self._scene_id,
             "map_id": self._map_id,
+            "sim_ts": sim_ts,
         }
+        if self._step_id is not None:
+            meta["step_id"] = self._step_id
+        if self._run_id:
+            meta["run_id"] = self._run_id
+        if self._calib_version:
+            meta["calib_version"] = self._calib_version
+        if self._seed is not None:
+            meta["seed"] = self._seed
         if phase == "boot":
             meta["initial_pose"] = self._read_ego_state()
             meta["streams"] = ["rgb", "depth", "lidar", "imu", "ego_state"]
             meta["watchdog_ms"] = self._edge_settings.watchdog_ms
         seq = self._next_seq_locked()
-        envelope = {
+        return {
             "stream": "session",
-            "sim_ts": 0.0,
+            "sim_ts": sim_ts,
             "wall_ts_ns": int(time.time() * 1e9),
             "seq": seq,
             "meta": meta,
             "payload_b64": "",
         }
+
+    def _send_session(self, phase: str, *, announce: bool = True) -> None:
+        """发送会话 boot/stop 帧（锁内构造、锁外发送，不持锁走 Kafka I/O）。
+
+        Args:
+            phase: ``boot`` / ``stop``。
+            announce: 是否落 INFO；重发的 boot 只留 DEBUG，避免每 2 s 刷屏。
+        """
+        with self._lock:
+            envelope = self._build_session_envelope_locked(phase)
         self._send(envelope)
         if announce:
-            logger.info("EdgeLink session %s: sim_id=%s scene=%s", phase, self._sim_id, self._scene_id)
+            logger.info(
+                "EdgeLink session %s: sim_id=%s scene=%s",
+                phase,
+                self._sim_id,
+                self._scene_id,
+            )
         else:
             logger.debug("EdgeLink session %s resend: sim_id=%s", phase, self._sim_id)
 
@@ -793,7 +954,7 @@ class EdgeLinkRuntime:
                 time.sleep(0.2)
                 continue
             try:
-                batches = consumer.poll(timeout_ms=200)
+                batches = consumer.poll(timeout_ms=100)
             except Exception as exc:  # noqa: BLE001  轮询失败退避重试，不退出循环
                 if not group_auth_hint_logged and _is_group_auth_error(exc):
                     # V3.10.5：消费组授权失败时只落一条 ERROR（避免 0.5s 刷屏），
@@ -850,14 +1011,22 @@ class EdgeLinkRuntime:
             return
         seq = _optional_int(frame.get("seq"))
         wall_ts_ns = _optional_int(frame.get("wall_ts_ns"))
+        # V3.11.0：控制帧绑定的仿真时钟（旧版车端无字段 → None，仅墙钟判据）
+        sim_ts = _optional_float(frame.get("sim_ts"))
+        step_id = _optional_int(frame.get("step_id"))
+        # V3.9.3：接收时刻在抢锁前记录，避免临界区排队放大 control_age
+        recv_ts = time.time()
         with self._lock:
             if seq is not None and self._last_control_seq is not None and seq <= self._last_control_seq:
                 return  # 重复/乱序：latest-wins 只接受更新的 seq
-            recv_ts = time.time()
             self._latest_linear_x = linear_x
             self._latest_angular_z = angular_z
             self._last_control_recv_ts = recv_ts
             self._last_control_wall_ts_ns = wall_ts_ns
+            if sim_ts is not None:
+                self._last_control_sim_ts = sim_ts
+            if step_id is not None:
+                self._last_control_step_id = step_id
             if seq is not None:
                 self._last_control_seq = seq
             self._control_count += 1
@@ -887,9 +1056,12 @@ class EdgeLinkRuntime:
             self._send_stamps[stream] = stamps
         stamps.append(now)
 
-    def _send(self, envelope: dict[str, Any]) -> bool:
-        """发送一条 JSON 信封到传感器上行 Topic（best-effort，不阻断仿真）。"""
-        producer = self._producer
+    def _send(self, envelope: dict[str, Any], producer: Any = None) -> bool:
+        """发送一条 JSON 信封到传感器上行 Topic（best-effort，不阻断仿真）。
+
+        ``producer`` 显式传入用于 stop 帧：此时 ``self._producer`` 已清空但连接待关闭。
+        """
+        producer = producer if producer is not None else self._producer
         if producer is None:
             return False
         key = self._sim_id.encode("utf-8")
@@ -973,6 +1145,16 @@ class EdgeLinkRuntime:
                 "control_hz": _rate_hz(self._control_stamps, now),
                 "last_linear_x": self._latest_linear_x,
                 "last_angular_z": self._latest_angular_z,
+                # V3.11.0 统一时钟契约诊断
+                "sim_time": self._sim_time,
+                "step_id": self._step_id,
+                "run_id": self._run_id,
+                "calib_version": self._calib_version,
+                "seed": self._seed,
+                "control_sim_ts": self._last_control_sim_ts,
+                "control_step_id": self._last_control_step_id,
+                "sim_lag_timeout_ms": self._edge_settings.sim_lag_timeout_ms,
+                "sim_lag_tripped": self._sim_lag_tripped,
                 "sensor_sent": dict(self._sent_counts),
                 "sensor_hz": {
                     name: _rate_hz(stamps, now)
@@ -1008,6 +1190,8 @@ class EdgeLinkRuntime:
             "watchdog_ms": stats["watchdog_ms"],
             "control_age_ms": stats["control_age_ms"],
             "control_hz": stats["control_hz"],
+            "sim_time": stats["sim_time"],
+            "step_id": stats["step_id"],
             "sensor_hz": stats["sensor_hz"],
             "send_errors": stats["send_errors"],
             "uptime_s": stats["uptime_s"],
@@ -1063,6 +1247,17 @@ def _optional_int(value: Any) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    """安全转有限 float（None/非法/非有限返回 None，V3.11.0 sim_ts 解析）。"""
+    if value is None:
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return None
+    return result if math.isfinite(result) else None
 
 
 __all__ = ["EdgeControl", "EdgeLinkRuntime"]

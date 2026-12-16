@@ -68,6 +68,11 @@ class CreateInstanceRequest(BaseModel):
     replay_config: Optional[dict[str, Any]] = None
     kafka: Optional[dict[str, Any]] = None
     quality: Optional[str] = None
+    # V3.11.0：批量执行/确定性/标定契约字段（suite runs 下发，存量请求缺省兼容）
+    run_id: Optional[str] = None
+    seed: Optional[int] = None
+    calib_version: Optional[str] = None
+    case_key: Optional[str] = None
 
     @property
     def resolved_sim_id(self) -> str:
@@ -133,6 +138,12 @@ class InstanceRecord:
         revision: 场景下发版本号（用于队列合并去重）。
         created_at/updated_at/started_at/finished_at: Unix 时间戳。
         watchdog_deadline: 看门狗绝对截止时间戳（0 表示未启动）。
+        run_id: 平台批量执行 run ID（V3.11.0，单实例执行为空串）。
+        seed: 确定性随机种子（V3.11.0，None 表示由场景派生）。
+        calib_version: 平台下发的标定版本（V3.11.0，不一致时阻断执行）。
+        phase: 显式执行阶段（V3.11.0：PREPARING/RUNNING/PAUSED/DEGRADED/
+            CLEANUP/ERROR，空串表示未进入阶段状态机）。
+        case_key: suite 用例键（V3.11.0，同场景多用例并行区分用）。
     """
 
     instance_id: str
@@ -163,6 +174,11 @@ class InstanceRecord:
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
     watchdog_deadline: float = 0.0
+    run_id: str = ""
+    seed: Optional[int] = None
+    calib_version: str = ""
+    phase: str = ""
+    case_key: str = ""
 
     # ── 序列化 ─────────────────────────────────────────────────────────────
 
@@ -193,6 +209,12 @@ class InstanceRecord:
             "recording_path": self.recording_path or None,
             "recording_bytes": self.recording_bytes,
             "recording_active": bool(self.recording_active),
+            # V3.11.0：批量执行/确定性/标定/阶段契约字段
+            "run_id": self.run_id or None,
+            "seed": self.seed,
+            "calib_version": self.calib_version or None,
+            "phase": self.phase or None,
+            "case_key": self.case_key or None,
             # V3.8.18：评估结论摘要上屏（succeeded 是平台执行状态，不等于
             # 场景评估通过；旧版面板只显平台状态，掩盖了评估 fail）。
             "evaluation": self._evaluation_view(),

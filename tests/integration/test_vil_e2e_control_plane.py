@@ -132,7 +132,7 @@ class _FakeRunner:
         self.snapshots: list[Any] = [_snapshot(SceneStatus.RUNNING, 0.0)]
 
     # 控制面接口
-    def load_scene(self, scene: Any) -> None:
+    def load_scene(self, scene: Any, **_kwargs: Any) -> None:
         self.scene = scene
 
     def start(self) -> None:

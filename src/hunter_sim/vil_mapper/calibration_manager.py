@@ -10,13 +10,33 @@ import json
 from pathlib import Path
 from typing import Optional
 
-from hunter_sim.common.exceptions import ConfigurationError
+from hunter_sim.common.exceptions import CalibrationMismatchError, ConfigurationError
 from hunter_sim.common.utils import get_logger
 from hunter_sim.engine.coordinate_converter import CalibrationParams
 
 logger = get_logger(__name__)
 
 _DEFAULT_CALIB_FILE = Path("data/calibration/vil_calibration.json")
+
+
+def ensure_calib_version(expected: str, actual: str, session: str = "") -> None:
+    """校验平台下发标定版本与会话标定版本一致（V3.11.0 阻断校验）。
+
+    任一侧为空视为未启用版本校验（兼容旧版平台/旧标定文件），直接放行；
+    两侧均非空且不一致时抛 :class:`CalibrationMismatchError`，由 executor
+    将实例标记 FAILED（``calibration_mismatch``），绝不静默执行。
+
+    Args:
+        expected: 平台下发的 calib_version。
+        actual: 会话标定参数的 calib_version。
+        session: 会话标识（异常上下文，如 sim_id）。
+
+    Raises:
+        CalibrationMismatchError: 两侧版本均非空且不一致。
+    """
+    if not expected or not actual or expected == actual:
+        return
+    raise CalibrationMismatchError(expected, actual, session=session)
 
 
 class CalibrationManager:

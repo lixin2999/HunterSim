@@ -392,7 +392,14 @@ def map_calibration(vil: Optional[dict[str, Any]]) -> Optional[CalibrationParams
     yaw0 = -map_heading - odom_heading
     x0 = map_x - (odom_x * math.cos(yaw0) - odom_y * math.sin(yaw0))
     y0 = map_y + (odom_x * math.sin(yaw0) + odom_y * math.cos(yaw0))
-    return CalibrationParams(x0=x0, y0=y0, yaw0=yaw0, z_source="map")
+    # V3.11.0：透传平台标定版本（缺失为空串，不启用版本阻断校验）
+    return CalibrationParams(
+        x0=x0,
+        y0=y0,
+        yaw0=yaw0,
+        z_source="map",
+        calib_version=str(calibration.get("calib_version") or ""),
+    )
 
 
 # ── 内部映射 ─────────────────────────────────────────────────────────────────

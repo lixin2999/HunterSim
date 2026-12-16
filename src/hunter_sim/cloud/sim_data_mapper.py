@@ -267,6 +267,9 @@ def build_sim_metrics(
     task: dict[str, Any],
     success_criteria_result: dict[str, Any],
     takeover_required: bool = False,
+    safety_rules: Optional[dict[str, Any]] = None,
+    tracking_control: Optional[dict[str, Any]] = None,
+    vil_consistency: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """构建 sim_metrics 消息（方案 §5.4）。
 
@@ -284,6 +287,9 @@ def build_sim_metrics(
         task: 任务完成度字典（含 takeover_required）。
         success_criteria_result: 成功准则明细。
         takeover_required: 是否发生人工接管。
+        safety_rules: 安全规则指标（V3.11.0，可选；None 不写入 payload）。
+        tracking_control: 跟踪控制指标（V3.11.0，可选）。
+        vil_consistency: 虚实一致性指标（V3.11.0，可选）。
 
     Returns:
         符合方案 §5.4 sim_metrics 格式的 dict 消息。
@@ -297,6 +303,13 @@ def build_sim_metrics(
         "task": {**task, "takeover_required": takeover_required},
         "success_criteria_result": success_criteria_result,
     }
+    # V3.11.0 三组拆分指标（无数据时不写入，旧版平台兼容）
+    if safety_rules is not None:
+        payload["safety_rules"] = safety_rules
+    if tracking_control is not None:
+        payload["tracking_control"] = tracking_control
+    if vil_consistency is not None:
+        payload["vil_consistency"] = vil_consistency
     return _envelope(
         sim_id=sim_id,
         vehicle_id=vehicle_id,
