@@ -502,6 +502,14 @@ class EdgeLinkSettings(BaseSettings):
             "/cmd_vel 即结束场景并判 fail；0 关闭"
         ),
     )
+    frame_barrier: bool = Field(
+        False,
+        description=(
+            "帧屏障（V3.12.0，同步模式，默认关）：控制帧 step_id 必须 ≥ 已发布传感器帧 "
+            "step_id 才应用，否则本 tick 保持上一控制并累计 barrier_miss；连续 miss 超 "
+            "sim_lag_timeout_ms 即刹停并判 INVALID(data_barrier_timeout)"
+        ),
+    )
 
 
 class ResourceSettings(BaseSettings):

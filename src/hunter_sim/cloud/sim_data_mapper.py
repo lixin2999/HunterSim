@@ -12,7 +12,7 @@
 信封格式::
 
     {
-      "schema_version": "1.0.0",
+      "schema_version": "1.1.0",
       "sim_id": "sim-20261023-0001",
       "vehicle_id": "HUNTER-001",   # SIL 模式为 None
       "scene_id": "uuid",
@@ -21,6 +21,11 @@
       "type": "sim_status",
       "payload": { ... }
     }
+
+V1.30.0 契约（当前 V3.12.0 起迁移到 ``1.1.0``）：新增可选顶层
+``quality``（qualitySummary）、``sim_status.payload`` 的 verdict/invalid_reasons、
+``sim_metrics.payload`` 的 verdict/invalid_reasons/data_quality。旧字段与旧键集
+保持不变，新字段仅在非 None 时写入（向后兼容 1.0.0 平台）。
 """
 
 from __future__ import annotations
@@ -31,7 +36,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Optional
 
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "1.1.0"
 
 
 # ─── sim_status payload ────────────────────────────────────────────────────────
@@ -56,6 +61,8 @@ class SimStatusPayload:
         edge_link: 真 SIL 边缘链路段（V3.9.0，可选）。仅装配 EdgeLinkRuntime 时
             携带：控制源/链路年龄/控制回传频率/看门狗态/各流馈送速率。
             未装配（脚本自车的普通 SIL/VIL）为 None，不影响既有字段。
+        verdict: 三态判定（V1.30.0，V3.12.0 起可选）。None 不写入 payload。
+        invalid_reasons: INVALID 原因受控词表（V1.30.0，可选）。None 不写入。
     """
 
     status: str
@@ -70,6 +77,8 @@ class SimStatusPayload:
     message: Optional[str] = None
     updated_at: float = 0.0
     edge_link: Optional[dict[str, Any]] = None
+    verdict: Optional[str] = None
+    invalid_reasons: Optional[list[str]] = None
 
     def __post_init__(self) -> None:
         if not self.updated_at:
@@ -87,9 +96,14 @@ def _envelope(
     seq: int,
     msg_type: str,
     payload: dict[str, Any],
+    quality: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """构建统一消息信封（方案 §5.4 公共字段）。"""
-    return {
+    """构建统一消息信封（方案 §5.4 公共字段）。
+
+    V3.12.0：``quality`` 非 None 时写入顶层 ``quality``（契约 1.1.0
+    qualitySummary）；为 None 时不写键，保持旧信封形状。
+    """
+    envelope: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "sim_id": sim_id,
         "vehicle_id": vehicle_id,
@@ -99,6 +113,9 @@ def _envelope(
         "type": msg_type,
         "payload": payload,
     }
+    if quality is not None:
+        envelope["quality"] = dict(quality)
+    return envelope
 
 
 # ─── 公开构造函数 ──────────────────────────────────────────────────────────────
@@ -112,6 +129,7 @@ def build_sim_status(
     seq: int = 0,
     timestamp: Optional[float] = None,
     vehicle_id: Optional[str] = None,
+    quality: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """构建 sim_status 消息。
 
@@ -125,6 +143,7 @@ def build_sim_status(
         seq: 消息序号（由 SimDataProducer 管理）。
         timestamp: Unix 时间戳（None 则使用当前时间）。
         vehicle_id: 孪生车 ID（SIL 模式保持 None）。
+        quality: 数据质量摘要（V3.12.0，可选；None 不写入信封）。
 
     Returns:
         符合方案 §5.4 格式的 dict 消息。
@@ -132,6 +151,11 @@ def build_sim_status(
     import time as _time  # noqa: PLC0415
 
     ts = timestamp if timestamp is not None else _time.time()
+    payload_dict = asdict(payload)
+    # V3.12.0：verdict/invalid_reasons 默认 None 表示不写键（schema 不接受 null）
+    for optional_key in ("verdict", "invalid_reasons"):
+        if payload_dict.get(optional_key) is None:
+            payload_dict.pop(optional_key, None)
     return _envelope(
         sim_id=sim_id,
         vehicle_id=vehicle_id or None,
@@ -139,7 +163,8 @@ def build_sim_status(
         timestamp=ts,
         seq=seq,
         msg_type="sim_status",
-        payload=asdict(payload),
+        payload=payload_dict,
+        quality=quality,
     )
 
 
@@ -270,6 +295,10 @@ def build_sim_metrics(
     safety_rules: Optional[dict[str, Any]] = None,
     tracking_control: Optional[dict[str, Any]] = None,
     vil_consistency: Optional[dict[str, Any]] = None,
+    verdict: Optional[str] = None,
+    invalid_reasons: Optional[list[str]] = None,
+    data_quality: Optional[dict[str, Any]] = None,
+    quality: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """构建 sim_metrics 消息（方案 §5.4）。
 
@@ -290,6 +319,10 @@ def build_sim_metrics(
         safety_rules: 安全规则指标（V3.11.0，可选；None 不写入 payload）。
         tracking_control: 跟踪控制指标（V3.11.0，可选）。
         vil_consistency: 虚实一致性指标（V3.11.0，可选）。
+        verdict: 三态判定 PASSED/FAILED/INVALID（V3.12.0，可选；None 不写入）。
+        invalid_reasons: INVALID 原因列表（V3.12.0，可选；None 不写入）。
+        data_quality: 数据质量摘要写入 payload.data_quality（V3.12.0，可选；None 不写入）。
+        quality: 数据质量摘要写入信封顶层 quality（V3.12.0，可选；None 不写入）。
 
     Returns:
         符合方案 §5.4 sim_metrics 格式的 dict 消息。
@@ -310,6 +343,13 @@ def build_sim_metrics(
         payload["tracking_control"] = tracking_control
     if vil_consistency is not None:
         payload["vil_consistency"] = vil_consistency
+    # V3.12.0 三态判定与数据质量（无数据时不写入，旧版平台兼容）
+    if verdict is not None:
+        payload["verdict"] = verdict
+    if invalid_reasons is not None:
+        payload["invalid_reasons"] = list(invalid_reasons)
+    if data_quality is not None:
+        payload["data_quality"] = dict(data_quality)
     return _envelope(
         sim_id=sim_id,
         vehicle_id=vehicle_id,
@@ -318,6 +358,7 @@ def build_sim_metrics(
         seq=seq,
         msg_type="sim_metrics",
         payload=payload,
+        quality=quality,
     )
 
 

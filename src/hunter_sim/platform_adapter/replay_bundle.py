@@ -140,6 +140,7 @@ class ReplayBundleBuilder:
         endpoint: Optional[Any],
     ) -> dict[str, Any]:
         """回放清单（自包含复现所需的全部元数据）。"""
+        evaluation_dict = evaluation if isinstance(evaluation, dict) else None
         return {
             "schema_version": "1.0.0",
             "run_id": record.run_id or None,
@@ -173,7 +174,21 @@ class ReplayBundleBuilder:
             },
             "recording": _recording_view(record_stats),
             "evaluation_passed": (
-                bool(evaluation.get("passed")) if isinstance(evaluation, dict) else None
+                bool(evaluation_dict.get("passed")) if evaluation_dict is not None else None
+            ),
+            # V3.12.0：三态判定与数据质量摘要（失败路径无评估时给空值）
+            "verdict": (
+                evaluation_dict.get("verdict") if evaluation_dict is not None else None
+            ),
+            "invalid_reasons": (
+                list(evaluation_dict.get("invalid_reasons") or [])
+                if evaluation_dict is not None
+                else []
+            ),
+            "data_quality": (
+                dict(evaluation_dict.get("data_quality") or {})
+                if evaluation_dict is not None
+                else {}
             ),
         }
 

@@ -961,6 +961,9 @@ class SimulationExecutor:
             "success": bool(evaluation.passed),
             "success_criteria_result": evaluation.success_criteria,
             "evaluation": evaluation.to_dict(),
+            # V3.12.0：三态判定与 INVALID 原因（PASSED/FAILED/INVALID）
+            "verdict": evaluation.verdict,
+            "invalid_reasons": list(evaluation.invalid_reasons),
             "artifacts": [artifact.to_public() for artifact in artifacts],
             "replay_manifest": next(
                 (
@@ -1064,11 +1067,19 @@ class SimulationExecutor:
         # V3.9.1：SIL_EDGE 下把控制帧参与度交给评估裁决（0 帧 = 车端整场未接入，
         # 自车被看门狗刹停，评估结论不可用）。未装配边缘链路时为 None，不参与裁决。
         edge_control_frames: Optional[int] = None
+        # V3.12.0：边缘链路数据质量摘要（S-B2 三态判定输入）；未装配/读取失败为 None
+        data_quality: Optional[dict[str, Any]] = None
         if context.edge_link is not None:
             try:
                 edge_control_frames = int(context.edge_link.stats.get("control_received", 0) or 0)
             except Exception:  # noqa: BLE001  诊断读取失败不阻断评估
                 edge_control_frames = 0
+            try:
+                raw_quality = getattr(context.edge_link, "data_quality", None)
+                if isinstance(raw_quality, dict):
+                    data_quality = raw_quality
+            except Exception:  # noqa: BLE001  质量读取失败不阻断评估
+                data_quality = None
             if edge_control_frames == 0:
                 logger.warning(
                     "edge_control_unavailable: 车端整场未回传 /cmd_vel（控制帧 0），"
@@ -1095,6 +1106,8 @@ class SimulationExecutor:
             min_thw_s=_criteria_float(criteria.get("min_thw_s")),
             max_tracking_error_m=_criteria_float(criteria.get("max_tracking_error_m")),
             max_twin_pose_error_m=_criteria_float(criteria.get("max_twin_pose_error_m")),
+            # V3.12.0：数据质量输入（None 时保持旧行为，不判 INVALID）
+            data_quality=data_quality,
         )
 
     def _write_artifacts(
@@ -1204,6 +1217,11 @@ class SimulationExecutor:
                 },
                 success_criteria_result=evaluation.success_criteria,
                 takeover_required=evaluation.takeover,
+                # V3.12.0：三态判定与数据质量（非 None 时写入 payload/信封）
+                verdict=evaluation.verdict,
+                invalid_reasons=list(evaluation.invalid_reasons),
+                data_quality=(evaluation.data_quality or None),
+                quality=(evaluation.data_quality or None),
             )
             producer.publish_metrics(metrics)
             for artifact in artifacts:
@@ -1644,6 +1662,9 @@ class SimulationExecutor:
                     ),
                     None,
                 )
+                # V3.12.0：失败路径评估同样携带三态判定与 INVALID 原因
+                result["verdict"] = evaluation.verdict
+                result["invalid_reasons"] = list(evaluation.invalid_reasons)
                 self._store.patch(record.instance_id, result=result)
                 # 证据合并晚于首次失败回传：补发一次带 replay 引用的结果摘要
                 self._publish_node_result(record.instance_id)

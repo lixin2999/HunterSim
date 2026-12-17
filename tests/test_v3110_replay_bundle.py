@@ -266,7 +266,12 @@ class TestReplayBundleBuilder:
                 record=record,
                 scene=_scene(),
                 clock_ticks=ticks,
-                evaluation={"passed": True},
+                evaluation={
+                    "passed": True,
+                    "verdict": "PASSED",
+                    "invalid_reasons": [],
+                    "data_quality": {"control_frames": 3},
+                },
                 record_stats=stats,
                 endpoint=endpoint,
             )
@@ -291,7 +296,7 @@ class TestReplayBundleBuilder:
             versions = manifest["versions"]
             assert set(versions) == {"hunter_sim", "carla", "sim_contract", "vil_constraint"}
             assert versions["hunter_sim"]
-            assert versions["sim_contract"] == "1.0.0"
+            assert versions["sim_contract"] == "1.1.0"
             assert versions["vil_constraint"] == "1.0.0"
             assert manifest["recording"]["local_path"] == str(tmp_path / "rec.mcap")
             assert manifest["recording"]["frame_count"] == 120
@@ -301,6 +306,10 @@ class TestReplayBundleBuilder:
             assert manifest["clock"]["last_sim_time"] == 0.10
             assert manifest["clock"]["truncated"] is False
             assert manifest["evaluation_passed"] is True
+            # V3.12.0：三态判定与数据质量摘要写入回放清单
+            assert manifest["verdict"] == "PASSED"
+            assert manifest["invalid_reasons"] == []
+            assert manifest["data_quality"] == {"control_frames": 3}
             rows = _read_jsonl(manager.directory, "clock_log.jsonl")
             assert [row["step_id"] for row in rows] == [1, 2]
             assert all("wall_ts" in row and "sim_time" in row for row in rows)
@@ -333,6 +342,10 @@ class TestReplayBundleBuilder:
             assert manifest["recording"] is None
             assert manifest["clock"]["tick_count"] == 0
             assert manifest["evaluation_passed"] is None
+            # V3.12.0：失败路径无评估时三态相关字段降级为空值
+            assert manifest["verdict"] is None
+            assert manifest["invalid_reasons"] == []
+            assert manifest["data_quality"] == {}
             assert _read_jsonl(manager.directory, "clock_log.jsonl") == []
         finally:
             store.close()

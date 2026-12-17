@@ -31,6 +31,11 @@ Topic 由**本类在 start() 时用 AdminClient 预建**（``sim_id`` 每轮都�
 给出**权限口径**的修法——按 ``carla.*`` 前缀授予
 ``CREATE/DESCRIBE/READ/WRITE``（单机测试环境可再开 broker
 ``auto.create.topics.enable`` 作兜底）。而不是静默跑完一场假 SIL。
+
+V3.12.0：帧屏障（S-B1，``EDGE_LINK_FRAME_BARRIER=true`` 时启用，默认关）与
+数据质量摘要（S-B2 ``data_quality`` 属性）：控制帧 ``step_id`` 必须不小于已发布
+传感器帧 ``step_id`` 才应用，否则保持上一控制并累计 ``barrier_miss``；连续 miss 超
+``sim_lag_timeout_ms`` 刹停并标记 ``barrier_timeout``（评估侧判 INVALID）。
 """
 
 from __future__ import annotations
@@ -91,6 +96,10 @@ _SIZE_DROP_LOG_INTERVAL_S = 10.0
 #: 首帧控制到达前的 boot 重发周期（秒）：车端晚加入也不会漏掉会话信令。
 _BOOT_RESEND_INTERVAL_S = 2.0
 
+#: CARLA 固定步长（秒）：传感器帧 meta 缺 step_id 时由 sim_ts 派生（50Hz 档，
+#: 与 scene_runner 固定步长一致）；车端 echo 的 control.step_id 与帧 step_id 同源。
+_DEFAULT_TICK_DELTA_S = 0.02
+
 
 @dataclass(frozen=True)
 class EdgeControl:
@@ -106,6 +115,9 @@ class EdgeControl:
         reason: ``fatal=True`` 时的失败原因（透传给场景失败描述）。
         sim_ts: 控制帧绑定的 CARLA 仿真时间（V3.11.0；旧版车端无此字段为 None）。
         step_id: 控制帧绑定的同步步进序号（V3.11.0）。
+        barrier_miss: V3.12.0 帧屏障未满足（控制帧 step_id 落后已发布传感器帧）：
+            ``stale=False`` 时表示沿用上一已应用控制；``stale=True`` 时表示无可用
+            上一控制或屏障超时刹停。
     """
 
     linear_x: float
@@ -115,6 +127,7 @@ class EdgeControl:
     reason: str = ""
     sim_ts: Optional[float] = None
     step_id: Optional[int] = None
+    barrier_miss: bool = False
 
 
 class EdgeLinkRuntime:
@@ -218,6 +231,25 @@ class EdgeLinkRuntime:
         self._sim_time: Optional[float] = None
         self._step_id: Optional[int] = None
         self._sim_lag_tripped = False
+
+        # V3.12.0 帧屏障（S-B1）与数据质量摘要（S-B2）
+        self._published_step_id: Optional[int] = None
+        self._has_applied_control = False
+        self._applied_linear_x = 0.0
+        self._applied_angular_z = 0.0
+        self._applied_sim_ts: Optional[float] = None
+        self._applied_step_id: Optional[int] = None
+        self._barrier_miss_count = 0
+        self._barrier_miss_since_sim: Optional[float] = None
+        self._barrier_miss_since_wall: Optional[float] = None
+        self._barrier_timeout_tripped = False
+        self._stream_seq_gaps: dict[str, int] = {}
+        self._control_seq_gaps = 0
+        self._max_control_gap_s = 0.0
+        self._last_advance_wall: Optional[float] = None
+        self._clock_stall_max_ms = 0.0
+        self._clock_regressed = False
+        self._lag_tripped_any = False
 
     # ── 配置 ────────────────────────────────────────────────────────────────
 
@@ -586,8 +618,7 @@ class EdgeLinkRuntime:
         with self._lock:
             self._steps += 1
             now = time.time()
-            if sim_time is not None:
-                self._sim_time = float(sim_time)
+            self._track_clock_locked(sim_time, now)
             if step_id is not None:
                 self._step_id = int(step_id)
             if self._first_step_ts is None:
@@ -641,13 +672,7 @@ class EdgeLinkRuntime:
                 else:
                     self._interrupted = False
                     self._sim_lag_tripped = False
-                    result = EdgeControl(
-                        self._latest_linear_x,
-                        self._latest_angular_z,
-                        stale=False,
-                        sim_ts=self._last_control_sim_ts,
-                        step_id=self._last_control_step_id,
-                    )
+                    result = self._apply_control_locked(now)
         if session_envelope is not None:
             self._send(session_envelope)
             if session_announce:
@@ -673,7 +698,109 @@ class EdgeLinkRuntime:
         limit_ms = self._edge_settings.sim_lag_timeout_ms
         if limit_ms <= 0 or self._sim_time is None or self._last_control_sim_ts is None:
             return False
-        return (self._sim_time - self._last_control_sim_ts) > limit_ms / 1000.0
+        tripped = (self._sim_time - self._last_control_sim_ts) > limit_ms / 1000.0
+        if tripped:
+            # V3.12.0：留痕供 data_quality 判 control_starved/clock_stalled
+            self._lag_tripped_any = True
+        return tripped
+
+    def _track_clock_locked(self, sim_time: Optional[float], now: float) -> None:
+        """跟踪仿真时钟推进/停滞/倒退（调用方持锁，V3.12.0）。
+
+        * 倒退：新 sim_time 小于上次（超浮点容差）→ 标记 ``clock_regressed``；
+        * 停滞：相邻两次推进之间的墙钟间隔记入 ``clock_stall_max_ms``；
+        * 本方法同时负责写入 ``_sim_time``（sim_time 为 None 时不动）。
+        """
+        if sim_time is None:
+            return
+        new_sim = float(sim_time)
+        if self._sim_time is None:
+            self._last_advance_wall = now
+        elif new_sim < self._sim_time - 1e-9:
+            self._clock_regressed = True
+        elif new_sim > self._sim_time + 1e-9:
+            if self._last_advance_wall is not None:
+                stall_ms = max(0.0, (now - self._last_advance_wall) * 1000.0)
+                if stall_ms > self._clock_stall_max_ms:
+                    self._clock_stall_max_ms = stall_ms
+            self._last_advance_wall = now
+        self._sim_time = new_sim
+
+    def _apply_control_locked(self, now: float) -> EdgeControl:
+        """按帧屏障决定本 tick 应用的控制帧（调用方持锁，V3.12.0 S-B1）。
+
+        未启用帧屏障或尚无已发布传感器帧时直接应用最新控制（存量行为）；
+        启用时要求 ``control.step_id >= published.step_id``：
+
+        * 满足：重置 miss 计时并应用最新控制（记入已应用控制缓存）；
+        * 未满足：累计 ``barrier_miss``，保持上一已应用控制（无上一控制时
+          零速刹停）；连续 miss 超 ``sim_lag_timeout_ms`` 后刹停并标记
+          ``barrier_timeout``（由评估侧判 INVALID(data_barrier_timeout)）。
+        """
+        if self._barrier_violated_locked():
+            self._barrier_miss_count += 1
+            if self._barrier_miss_since_wall is None:
+                self._barrier_miss_since_wall = now
+                self._barrier_miss_since_sim = self._sim_time
+            elapsed_s = self._barrier_miss_elapsed_locked(now)
+            limit_ms = self._edge_settings.sim_lag_timeout_ms
+            if limit_ms > 0 and elapsed_s > limit_ms / 1000.0:
+                if not self._barrier_timeout_tripped:
+                    self._barrier_timeout_tripped = True
+                    logger.error(
+                        "EdgeLink 帧屏障超时：控制帧 step_id=%s 连续落后已发布传感器帧 "
+                        "step_id=%s 超 %dms → 刹停并判 INVALID(data_barrier_timeout)",
+                        self._last_control_step_id,
+                        self._published_step_id,
+                        limit_ms,
+                    )
+                return EdgeControl(0.0, 0.0, stale=True, barrier_miss=True)
+            if self._has_applied_control:
+                return EdgeControl(
+                    self._applied_linear_x,
+                    self._applied_angular_z,
+                    stale=False,
+                    sim_ts=self._applied_sim_ts,
+                    step_id=self._applied_step_id,
+                    barrier_miss=True,
+                )
+            return EdgeControl(0.0, 0.0, stale=True, barrier_miss=True)
+        self._barrier_miss_since_wall = None
+        self._barrier_miss_since_sim = None
+        self._applied_linear_x = self._latest_linear_x
+        self._applied_angular_z = self._latest_angular_z
+        self._applied_sim_ts = self._last_control_sim_ts
+        self._applied_step_id = self._last_control_step_id
+        self._has_applied_control = True
+        return EdgeControl(
+            self._latest_linear_x,
+            self._latest_angular_z,
+            stale=False,
+            sim_ts=self._last_control_sim_ts,
+            step_id=self._last_control_step_id,
+        )
+
+    def _barrier_violated_locked(self) -> bool:
+        """帧屏障是否未满足（调用方持锁）。
+
+        未开启 / 尚未发布任何带 step_id 的传感器帧时跳过（保持存量行为）；
+        已发布但控制帧不带 step_id（旧版车端）视为未满足。
+        """
+        if not self._edge_settings.frame_barrier:
+            return False
+        if self._published_step_id is None:
+            return False
+        if self._last_control_step_id is None:
+            return True
+        return self._last_control_step_id < self._published_step_id
+
+    def _barrier_miss_elapsed_locked(self, now: float) -> float:
+        """连续 miss 持续时长（秒，调用方持锁）：优先用仿真时钟差保证确定性。"""
+        if self._barrier_miss_since_sim is not None and self._sim_time is not None:
+            return max(0.0, self._sim_time - self._barrier_miss_since_sim)
+        if self._barrier_miss_since_wall is not None:
+            return max(0.0, now - self._barrier_miss_since_wall)
+        return 0.0
 
     def _first_control_timeout(self, now: float) -> bool:
         """首帧控制是否已超时（幂等，只告警一次）。
@@ -720,6 +847,8 @@ class EdgeLinkRuntime:
         if self._interrupted:
             reason = "edge_control_sim_stale" if self._sim_lag_tripped else "edge_control_watchdog"
             return ("PAUSED", reason)
+        if self._barrier_timeout_tripped:
+            return ("PAUSED", "edge_control_barrier_timeout")
         return None
 
     # ── 传感器上行（edge_link_sink 回调，编码 worker 线程调用）─────────────────
@@ -746,6 +875,15 @@ class EdgeLinkRuntime:
         """
         if not payload:
             return False
+        meta_dict = dict(meta or {})
+        explicit_step = _optional_int(meta_dict.get("step_id"))
+        step_id = (
+            explicit_step
+            if explicit_step is not None
+            else int(round(float(sim_ts) / _DEFAULT_TICK_DELTA_S))
+        )
+        # V3.12.0：传感器帧 meta 统一打 step_id（帧屏障与车端 echo 同源）
+        meta_dict["step_id"] = step_id
         fps = self._fps_for(stream)
         now = time.time()
         with self._lock:
@@ -772,10 +910,16 @@ class EdgeLinkRuntime:
             "sim_ts": float(sim_ts),
             "wall_ts_ns": int(wall_ts_ns),
             "seq": seq,
-            "meta": dict(meta or {}),
+            "meta": meta_dict,
             "payload_b64": base64.b64encode(payload).decode("ascii"),
         }
-        return self._send(envelope)
+        sent = self._send(envelope)
+        with self._lock:
+            if sent:
+                self._remember_published_step_locked(step_id)
+            else:
+                self._stream_seq_gaps[stream] = self._stream_seq_gaps.get(stream, 0) + 1
+        return sent
 
     def _fps_for(self, stream: str) -> float:
         """流的上行限频（Hz）；未知流不限频（返回 0）。"""
@@ -822,11 +966,12 @@ class EdgeLinkRuntime:
                 else float(state.get("sim_ts", 0.0) or 0.0)
             )
             state["sim_ts"] = sim_ts
-            if self._step_id is not None:
-                state["step_id"] = self._step_id
+            ego_step_id = self._step_id
+            if ego_step_id is None:
+                ego_step_id = int(round(sim_ts / _DEFAULT_TICK_DELTA_S))
+            state["step_id"] = ego_step_id
             meta: dict[str, Any] = {"frame_id": "base_link", "encoding": "json"}
-            if self._step_id is not None:
-                meta["step_id"] = self._step_id
+            meta["step_id"] = ego_step_id
             if self._run_id:
                 meta["run_id"] = self._run_id
             if self._calib_version:
@@ -840,7 +985,12 @@ class EdgeLinkRuntime:
                 "meta": meta,
                 "payload_b64": base64.b64encode(payload).decode("ascii"),
             }
-        self._send(envelope)
+        sent = self._send(envelope)
+        with self._lock:
+            if sent:
+                self._remember_published_step_locked(ego_step_id)
+            else:
+                self._stream_seq_gaps["ego_state"] = self._stream_seq_gaps.get("ego_state", 0) + 1
 
     def _read_ego_state(self, ego: Any = None) -> Optional[dict[str, Any]]:
         """读自车真值（tick 线程 = 信箱 owner，直读安全）；失败降级 None。
@@ -1019,6 +1169,10 @@ class EdgeLinkRuntime:
         with self._lock:
             if seq is not None and self._last_control_seq is not None and seq <= self._last_control_seq:
                 return  # 重复/乱序：latest-wins 只接受更新的 seq
+            if self._last_control_recv_ts is not None:
+                gap_s = max(0.0, recv_ts - self._last_control_recv_ts)
+                if gap_s > self._max_control_gap_s:
+                    self._max_control_gap_s = gap_s
             self._latest_linear_x = linear_x
             self._latest_angular_z = angular_z
             self._last_control_recv_ts = recv_ts
@@ -1028,6 +1182,8 @@ class EdgeLinkRuntime:
             if step_id is not None:
                 self._last_control_step_id = step_id
             if seq is not None:
+                if self._last_control_seq is not None and seq > self._last_control_seq + 1:
+                    self._control_seq_gaps += seq - self._last_control_seq - 1
                 self._last_control_seq = seq
             self._control_count += 1
             self._control_stamps.append(recv_ts)
@@ -1047,6 +1203,11 @@ class EdgeLinkRuntime:
         """单调全局序号（调用方持锁）。"""
         self._seq += 1
         return self._seq
+
+    def _remember_published_step_locked(self, step_id: int) -> None:
+        """记录已发布的传感器帧最大 step_id（帧屏障基准，调用方持锁，V3.12.0）。"""
+        if self._published_step_id is None or step_id > self._published_step_id:
+            self._published_step_id = step_id
 
     def _stamp_send_locked(self, stream: str, now: float) -> None:
         """记一次实际上行样本（调用方持锁）；仅用于馈送速率滑窗。"""
@@ -1118,6 +1279,82 @@ class EdgeLinkRuntime:
     # ── 可观测 ──────────────────────────────────────────────────────────────
 
     @property
+    def data_quality(self) -> dict[str, Any]:
+        """数据质量摘要（V3.12.0 S-B2，C-B1 ``qualitySummary`` 结构）。
+
+        评估侧据此判定 ``verdict``/``invalid_reasons``（规范 §7.2），
+        平台侧写入 ``sim_metrics.data_quality`` 与顶层信封 ``quality``。
+        """
+        with self._lock:
+            return self._data_quality_locked(time.time())
+
+    def _data_quality_locked(self, now: float) -> dict[str, Any]:
+        """汇总链路数据质量（调用方持锁，V3.12.0）。
+
+        口径：
+        * ``streams[<name>].frames``：实际上行帧数（含 ego_state）；
+        * ``drops``：尺寸超限丢弃（记录/载荷超限；限频丢弃是预期节流不计入）；
+        * ``drop_rate = drops / (frames + drops)``；
+        * ``seq_gaps``：发送失败导致的序号跳号（单流递增 seq 的缺口数）；
+        * ``clock_stalled_ms``：仿真时钟相邻推进间隔的最大墙钟时长；
+        * ``quality_flags``：按规范 §7.1 受控词表去重保序输出。
+        """
+        watchdog_ms = float(self._edge_settings.watchdog_ms)
+        sim_lag_ms = float(self._edge_settings.sim_lag_timeout_ms)
+        streams: dict[str, dict[str, Any]] = {}
+        stalled_streams = False
+        stream_gaps = 0
+        for name in _STREAM_FPS_FIELDS:
+            frames = int(self._sent_counts.get(name, 0))
+            drops = int(self._size_drops.get(name, 0))
+            total = frames + drops
+            drop_rate = round(drops / total, 6) if total > 0 else 0.0
+            gaps = int(self._stream_seq_gaps.get(name, 0))
+            stream_gaps += gaps
+            streams[name] = {
+                "frames": frames,
+                "drops": drops,
+                "drop_rate": drop_rate,
+                "seq_gaps": gaps,
+            }
+            last_send = self._last_send_ts.get(name)
+            if last_send is None or (now - last_send) * 1000.0 > watchdog_ms:
+                stalled_streams = True
+        current_stall_ms = 0.0
+        if self._last_advance_wall is not None:
+            current_stall_ms = max(0.0, (now - self._last_advance_wall) * 1000.0)
+        clock_stalled_ms = round(max(self._clock_stall_max_ms, current_stall_ms), 1)
+        flags: list[str] = []
+
+        def _flag(name: str, condition: bool) -> None:
+            if condition and name not in flags:
+                flags.append(name)
+
+        _flag("seq_gap", stream_gaps > 0 or self._control_seq_gaps > 0)
+        _flag("stream_stalled", stalled_streams)
+        _flag("clock_stalled", clock_stalled_ms > watchdog_ms or self._lag_tripped_any)
+        _flag("clock_regressed", self._clock_regressed)
+        _flag(
+            "control_starved",
+            self._control_count == 0
+            or self._lag_tripped_any
+            or (sim_lag_ms > 0 and self._max_control_gap_s > sim_lag_ms / 1000.0),
+        )
+        _flag("barrier_miss", self._barrier_miss_count > 0)
+        _flag("first_control_timeout", self._first_control_fatal)
+        _flag("data_barrier_timeout", self._barrier_timeout_tripped)
+        return {
+            "streams": streams,
+            "clock_stalled_ms": clock_stalled_ms,
+            "control_frames": int(self._control_count),
+            "control_seq_gaps": int(self._control_seq_gaps),
+            "barrier_miss": int(self._barrier_miss_count),
+            "barrier_timeout": bool(self._barrier_timeout_tripped),
+            "first_control_timeout": bool(self._first_control_fatal),
+            "quality_flags": flags,
+        }
+
+    @property
     def stats(self) -> dict[str, Any]:
         """链路诊断（脱敏，供 sim_status/sim_telemetry 的 edge_link 段与 viz 卡片）。"""
         with self._lock:
@@ -1155,6 +1392,11 @@ class EdgeLinkRuntime:
                 "control_step_id": self._last_control_step_id,
                 "sim_lag_timeout_ms": self._edge_settings.sim_lag_timeout_ms,
                 "sim_lag_tripped": self._sim_lag_tripped,
+                # V3.12.0 帧屏障与数据质量摘要
+                "frame_barrier": bool(self._edge_settings.frame_barrier),
+                "barrier_miss": self._barrier_miss_count,
+                "barrier_timeout": self._barrier_timeout_tripped,
+                "quality_flags": self._data_quality_locked(now)["quality_flags"],
                 "sensor_sent": dict(self._sent_counts),
                 "sensor_hz": {
                     name: _rate_hz(stamps, now)

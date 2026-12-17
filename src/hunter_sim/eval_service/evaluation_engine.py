@@ -55,6 +55,143 @@ _EVAL_THRESHOLDS: list[tuple[EvalGrade, float, float]] = [
     (EvalGrade.C, 0.50, 0.10),
 ]
 
+#: V3.12.0：评估三态判定（规范 §7.2）
+VERDICT_PASSED = "PASSED"
+VERDICT_FAILED = "FAILED"
+VERDICT_INVALID = "INVALID"
+VERDICTS = (VERDICT_PASSED, VERDICT_FAILED, VERDICT_INVALID)
+
+#: V3.12.0：INVALID 原因 / quality_flags 受控词表（与 HunterCore schema 对齐，规范 §7.1）
+INVALID_REASONS = frozenset(
+    {
+        "seq_gap",
+        "stream_stalled",
+        "clock_stalled",
+        "clock_regressed",
+        "control_starved",
+        "barrier_miss",
+        "calibration_mismatch",
+        "first_control_timeout",
+        "data_barrier_timeout",
+    }
+)
+
+#: 关键传感器流（至少一路有效）：丢帧率/中断超门槛判 INVALID(stream_stalled)
+KEY_QUALITY_STREAMS = ("lidar", "imu", "rgb")
+#: 关键流丢帧率门槛（目标初值 0.1% → 有效率 ≥ 99.9%，规范 §11）
+MAX_KEY_STREAM_DROP_RATE = 0.001
+#: 单流 seq 跳号率门槛（目标初值 1%）
+MAX_STREAM_SEQ_GAP_RATE = 0.01
+
+
+def _nonneg_int(value: Any) -> Optional[int]:
+    """安全转非负整数（None/bool/非法/负值返回 None）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        return None
+    return result if result >= 0 else None
+
+
+def _nonneg_float(value: Any) -> Optional[float]:
+    """安全转非负有限浮点（None/非法/负值返回 None）。"""
+    result = _finite_float(value)
+    if result is None or result < 0.0:
+        return None
+    return result
+
+
+def derive_invalid_reasons(
+    data_quality: Optional[dict[str, Any]],
+    vehicle_states: list[dict[str, Any]],
+    edge_control_frames: Optional[int] = None,
+) -> list[str]:
+    """由数据质量摘要推导 INVALID 原因（规范 §7.2，V3.12.0）。
+
+    判据映射：
+    ① 关键传感器流（lidar/imu/rgb）任一整场无帧或丢帧率 > 0.1% → ``stream_stalled``；
+    ② 控制帧整场 0 帧 / quality_flags 带 ``control_starved`` → ``control_starved``；
+    ③ ``clock_stalled`` / ``clock_regressed`` 标记直通；
+    ④ ``first_control_timeout`` / ``barrier_timeout`` / ``calibration_mismatch`` 直通；
+    ⑤ 单流 seq 跳号率 > 1% → ``seq_gap``；
+    ⑥ 评估必需输入缺失（车辆状态帧为空）→ ``stream_stalled``。
+
+    ``data_quality=None`` 时仅保留 ⑥ 之外的判定不作质量裁决（返回空列表，
+    由调用方保持存量 PASSED/FAILED 语义）；空列表表示数据有效性满足。
+    """
+    if not isinstance(data_quality, dict):
+        return []
+    reasons: list[str] = []
+
+    def _add(reason: str) -> None:
+        if reason in INVALID_REASONS and reason not in reasons:
+            reasons.append(reason)
+
+    # ⑥ 评估必需输入缺失（车辆状态帧为空）
+    if not vehicle_states:
+        _add("stream_stalled")
+
+    raw_flags = data_quality.get("quality_flags")
+    flags = (
+        {str(flag) for flag in raw_flags}
+        if isinstance(raw_flags, (list, tuple, set))
+        else set()
+    )
+    for flag in (
+        "clock_stalled",
+        "clock_regressed",
+        "calibration_mismatch",
+        "first_control_timeout",
+        "data_barrier_timeout",
+        "control_starved",
+    ):
+        if flag in flags:
+            _add(flag)
+    if data_quality.get("first_control_timeout") is True:
+        _add("first_control_timeout")
+    if data_quality.get("barrier_timeout") is True:
+        _add("data_barrier_timeout")
+
+    # ② 控制帧整场 0 帧（data_quality 未给时回退评估入参）
+    control_frames = _nonneg_int(data_quality.get("control_frames"))
+    if control_frames is None:
+        control_frames = _nonneg_int(edge_control_frames)
+    if control_frames == 0:
+        _add("control_starved")
+
+    # ①⑤ 各流丢帧/中断与 seq 跳号率（streams 存在时自行判定，避免非关键流误判）
+    streams = data_quality.get("streams")
+    if isinstance(streams, dict):
+        key_streams_present = False
+        for name, raw in streams.items():
+            if not isinstance(raw, dict):
+                continue
+            frames = _nonneg_int(raw.get("frames")) or 0
+            drops = _nonneg_int(raw.get("drops")) or 0
+            gaps = _nonneg_int(raw.get("seq_gaps")) or 0
+            total = frames + drops
+            drop_rate = _nonneg_float(raw.get("drop_rate"))
+            if drop_rate is None:
+                drop_rate = drops / total if total > 0 else 0.0
+            if name in KEY_QUALITY_STREAMS:
+                key_streams_present = True
+                if frames <= 0 or drop_rate > MAX_KEY_STREAM_DROP_RATE:
+                    _add("stream_stalled")
+            if total > 0 and gaps > 0 and (gaps / total) > MAX_STREAM_SEQ_GAP_RATE:
+                _add("seq_gap")
+        if not key_streams_present:
+            # ⑥ 关键流全部缺失（只有非关键流或 streams 为空）
+            _add("stream_stalled")
+    else:
+        # 无 streams 明细时回退 quality_flags 直通
+        if "stream_stalled" in flags:
+            _add("stream_stalled")
+        if "seq_gap" in flags:
+            _add("seq_gap")
+    return reasons
+
 
 def determine_grade(pass_rate: float, collision_rate: float) -> EvalGrade:
     """根据通过率和碰撞率确定评估等级。
@@ -326,6 +463,9 @@ class SceneEvaluationResult:
         safety_rules: 安全规则指标（V3.11.0，总是计算）。
         tracking_control: 跟踪控制指标（V3.11.0，无跟踪采样时 None）。
         vil_consistency: 虚实一致性指标（V3.11.0，非 VIL/无孪生帧时 None）。
+        verdict: 三态判定（V3.12.0）：PASSED / FAILED / INVALID，缺省由 passed 推导。
+        invalid_reasons: INVALID 原因列表（受控词表，V3.12.0）。
+        data_quality: 链路数据质量摘要（V3.12.0，无质量数据时为空 dict）。
     """
 
     scene_id: str
@@ -343,12 +483,21 @@ class SceneEvaluationResult:
     safety_rules: Optional[SafetyRuleMetrics] = None
     tracking_control: Optional[TrackingControlMetrics] = None
     vil_consistency: Optional[VILConsistencyMetrics] = None
+    verdict: str = ""
+    invalid_reasons: list[str] = field(default_factory=list)
+    data_quality: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.verdict:
+            self.verdict = VERDICT_PASSED if self.passed else VERDICT_FAILED
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "scene_id": self.scene_id,
             "grade": self.grade.value,
             "passed": self.passed,
+            "verdict": self.verdict,
+            "invalid_reasons": list(self.invalid_reasons),
             "timestamp": self.timestamp,
             "takeover": self.takeover,
             "success_criteria": self.success_criteria,
@@ -356,6 +505,7 @@ class SceneEvaluationResult:
             "efficiency": self.efficiency.to_dict(),
             "comfort": self.comfort.to_dict(),
             "events": self.events,
+            "data_quality": self.data_quality,
         }
         # V3.11.0 三组拆分指标（无数据时不写入，旧版报告格式兼容）
         if self.safety_rules is not None:
@@ -395,6 +545,7 @@ class EvaluationEngine:
         min_thw_s: float | None = None,
         max_tracking_error_m: float | None = None,
         max_twin_pose_error_m: float | None = None,
+        data_quality: dict[str, Any] | None = None,
     ) -> SceneEvaluationResult:
         """计算单场景的完整评估结果。
 
@@ -431,6 +582,9 @@ class EvaluationEngine:
                 None 表示不下发该判据。
             max_tracking_error_m: 平台成功判据的横向跟踪误差上限（米，V3.11.0）。
             max_twin_pose_error_m: 平台成功判据的孪生位姿偏差上限（米，V3.11.0）。
+            data_quality: 链路数据质量摘要（V3.12.0，``edge_link.data_quality``
+                结构）；None 时保持存量 PASSED/FAILED 二态语义，给出时按规范
+                §7.2 判定 INVALID（不计入通过率分母）。
 
         Returns:
             SceneEvaluationResult。
@@ -569,6 +723,19 @@ class EvaluationEngine:
         )
 
         # 等级判定（单场景用 pass/fail，批量用 pass_rate）
+        # V3.12.0：三态判定（规范 §7.2）——给出 data_quality 时按数据质量判
+        # INVALID；无 data_quality（旧调用/无边缘链路）保持二态兼容。
+        verdict = VERDICT_PASSED if passed else VERDICT_FAILED
+        invalid_reasons: list[str] = []
+        quality_summary: dict[str, Any] = {}
+        if data_quality is not None:
+            quality_summary = dict(data_quality)
+            invalid_reasons = derive_invalid_reasons(
+                quality_summary, vehicle_states, edge_control_frames
+            )
+            if invalid_reasons:
+                verdict = VERDICT_INVALID
+                passed = False
         grade = EvalGrade.S if passed else EvalGrade.D
 
         return SceneEvaluationResult(
@@ -584,6 +751,9 @@ class EvaluationEngine:
             safety_rules=safety_rules,
             tracking_control=tracking,
             vil_consistency=consistency,
+            verdict=verdict,
+            invalid_reasons=invalid_reasons,
+            data_quality=quality_summary,
         )
 
     @staticmethod
@@ -647,6 +817,10 @@ class EvaluationEngine:
                     if result.vil_consistency is not None
                     else None
                 ),
+                # V3.12.0 三态与数据质量（C-B2）
+                verdict=result.verdict,
+                invalid_reasons=list(result.invalid_reasons),
+                data_quality=(result.data_quality or None),
             )
             sim_data_producer.publish_metrics(metrics_msg)
 
@@ -990,42 +1164,73 @@ class BatchEvaluator:
         """返回全部场景评估结果。"""
         return list(self._results)
 
+    def _valid_results(self) -> list[SceneEvaluationResult]:
+        """参与通过率/等级统计的结果（排除 INVALID，V3.12.0 规范 §7.2）。"""
+        return [r for r in self._results if r.verdict != VERDICT_INVALID]
+
     def overall_grade(self) -> EvalGrade:
-        """计算批量评估总体等级。"""
-        if not self._results:
+        """计算批量评估总体等级（INVALID 不计入分母；无有效场景返 D）。"""
+        valid = self._valid_results()
+        if not valid:
             return EvalGrade.D
-        pass_rate = sum(1 for r in self._results if r.passed) / len(self._results)
-        collision_rate = sum(1 for r in self._results if r.safety.collision_count > 0) / len(self._results)
+        pass_rate = sum(1 for r in valid if r.passed) / len(valid)
+        collision_rate = sum(1 for r in valid if r.safety.collision_count > 0) / len(valid)
         return determine_grade(pass_rate, collision_rate)
 
     def summary(self) -> dict[str, Any]:
-        """返回批量评估摘要（含文档 §9.2.4 任务指标与 §9.5 汇总项）。"""
+        """返回批量评估摘要（含文档 §9.2.4 任务指标与 §9.5 汇总项）。
+
+        V3.12.0：INVALID 单独计数并列出原因，不计入 pass_rate/等级/均值分母；
+        ``results`` 保留全量（含 INVALID 场景明细）。
+        """
         total = len(self._results)
         if total == 0:
             return {"total": 0}
-        passed = sum(1 for r in self._results if r.passed)
+        valid = self._valid_results()
+        valid_count = len(valid)
+        invalid_results = [r for r in self._results if r.verdict == VERDICT_INVALID]
+        passed = sum(1 for r in valid if r.passed)
+        invalid_reasons: list[str] = []
+        for result in invalid_results:
+            for reason in result.invalid_reasons:
+                if reason not in invalid_reasons:
+                    invalid_reasons.append(reason)
+
+        def _rate(count: int) -> float:
+            return count / valid_count if valid_count > 0 else 0.0
+
+        def _avg(total_value: float) -> float:
+            return total_value / valid_count if valid_count > 0 else 0.0
+
         return {
             "total_scenes": total,
+            "valid_scenes": valid_count,
+            "invalid": len(invalid_results),
             "passed": passed,
-            "failed": total - passed,
-            "pass_rate": passed / total,
+            "failed": valid_count - passed,
+            "pass_rate": _rate(passed),
+            # V3.12.0 三态：INVALID 场景与原因汇总
+            "invalid_scenes": [r.scene_id for r in invalid_results],
+            "invalid_reasons": invalid_reasons,
             # 任务指标（文档 §9.2.4）
-            "collision_rate": sum(1 for r in self._results if r.safety.collision_count > 0) / total,
-            "takeover_rate": sum(1 for r in self._results if r.takeover) / total,
-            "target_achievement_rate": sum(
-                1 for r in self._results if r.efficiency.completion_rate >= 1.0
-            ) / total,
+            "collision_rate": _rate(sum(1 for r in valid if r.safety.collision_count > 0)),
+            "takeover_rate": _rate(sum(1 for r in valid if r.takeover)),
+            "target_achievement_rate": _rate(
+                sum(1 for r in valid if r.efficiency.completion_rate >= 1.0)
+            ),
             "overall_grade": self.overall_grade().value,
-            "avg_collision_count": sum(r.safety.collision_count for r in self._results) / total,
+            "avg_collision_count": _avg(sum(r.safety.collision_count for r in valid)),
             # 各指标均值（文档 §9.5 汇总报告）
             "metric_averages": {
-                "avg_speed_ms": round(sum(r.efficiency.avg_speed_ms for r in self._results) / total, 3),
-                "avg_distance_m": round(sum(r.efficiency.total_distance_m for r in self._results) / total, 2),
-                "avg_acceleration_ms2": round(sum(r.comfort.avg_acceleration_ms2 for r in self._results) / total, 3),
-                "avg_jerk_ms3": round(sum(r.comfort.avg_jerk_ms3 for r in self._results) / total, 3),
+                "avg_speed_ms": round(_avg(sum(r.efficiency.avg_speed_ms for r in valid)), 3),
+                "avg_distance_m": round(_avg(sum(r.efficiency.total_distance_m for r in valid)), 2),
+                "avg_acceleration_ms2": round(
+                    _avg(sum(r.comfort.avg_acceleration_ms2 for r in valid)), 3
+                ),
+                "avg_jerk_ms3": round(_avg(sum(r.comfort.avg_jerk_ms3 for r in valid)), 3),
             },
-            # 失败场景列表（文档 §9.5 汇总报告）
-            "failed_scenes": [r.scene_id for r in self._results if not r.passed],
+            # 失败场景列表（文档 §9.5 汇总报告；不含 INVALID）
+            "failed_scenes": [r.scene_id for r in valid if not r.passed],
             "results": [r.to_dict() for r in self._results],
         }
 

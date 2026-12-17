@@ -1317,7 +1317,9 @@ class TestSessionSignalling:
         assert envelope["sim_ts"] == 1.25
         assert envelope["wall_ts_ns"] == 1_760_000_000_000_000_000
         assert envelope["seq"] == 1
-        assert envelope["meta"] == {"width": 640}
+        # V3.12.0：meta 统一打 step_id（帧屏障与车端 echo 同源）
+        assert envelope["meta"]["width"] == 640
+        assert isinstance(envelope["meta"]["step_id"], int)
         assert base64.b64decode(envelope["payload_b64"]) == payload
 
     def test_seq_is_monotonic_across_streams(self, monkeypatch: pytest.MonkeyPatch) -> None:

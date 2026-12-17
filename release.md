@@ -5673,3 +5673,67 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `deployment_and_operations.md`：版本头 → V3.11.0；新增 `### V3.10.5 → V3.11.0` 升级章节（多端点配置/约束开关/标定阻断/验收/回滚）。
 - `docs/单机部署指南.md`：版本头 → V3.11.0；故障速查表新增 calibration_mismatch、约束超时 fail-open、busy 重排队三行。
 - `pyproject.toml`：`version` 3.10.5 → **3.11.0**。
+
+---
+
+## V3.12.0 — 帧屏障（EDGE_LINK_FRAME_BARRIER）+ 三态判定 INVALID + 数据质量摘要 qualitySummary（契约 1.1.0）
+
+**发布日期**：2026-12-17
+**版本定位**：功能新增（minor）。对齐 HunterCore V1.30.0 契约（`carla_sensor_data.schema.json` 1.1.0：`qualitySummary`、`verdict`/`invalidReasons`、`sim_metrics.data_quality`、信封顶层 `quality`）与 HunterEdge V0.5.0（sil_bridge V0.3.0 中继 `/clock` + `edge_control.quality`），落实《SIL-VIL 三端闭环改进方案》§5 阶段 2（S-B1 帧屏障 + S-B2 INVALID 判定）。既有脚本自车与旧车端行为不变。
+
+### 根因 / 背景（本轮补齐的缺口）
+
+| 缺口 | 后果 |
+|------|------|
+| 控制帧与传感器帧无步序屏障：车端可能用旧步序传感器算出的 `/cmd_vel` 驱动更新的仿真 tick | 闭环在时间上错位，弱网/抖动时出现「用旧感知控新车」的假闭环，评估结论不可信 |
+| 评估只有 `passed` 二态：链路质量差（断流/丢帧/时钟停滞/控制饥荒）导致的失败与「算法真的没通过」混在一起 | `pass_rate` 被数据质量问题污染，无法区分「方案不行」与「这一跑数据不可信」 |
+| 无统一数据质量摘要 | 平台/车端/仿真端各自数数，没有可对账的 qualitySummary 口径 |
+
+### 变更
+
+**A. S-B1 帧屏障与链路质量统计（`cloud/edge_link.py` + `common/models.py`）**
+1. `EdgeLinkSettings` 新增 `frame_barrier: bool = False`（`EDGE_LINK_FRAME_BARRIER`，默认关，可被 `extra_params.edge_link` 逐实例覆盖）。
+2. `publish_sensor` / `publish_ego_state` 记录已发布的最大 `step_id`（显式 `step_id` 优先，否则 `int(round(sim_ts / 0.02))`），并统一写入信封 `meta.step_id`（传感器信封顶层无 `step_id`，车端读 `meta.step_id`）。
+3. 屏障开启时 `_handle_control` 仅接受 `step_id >= published_step_id` 的控制帧；落后帧判 `barrier_miss`：保持上一已应用控制（无上一控制则零速 stale）并累计计数；连续 miss（优先按 sim_time 差，回退墙钟）超 `sim_lag_timeout_ms` → 刹停 `stale=True, barrier_miss=True` 并粘滞标记（非 fatal），`status_override()` 报 `PAUSED/edge_control_barrier_timeout`。
+4. 统计增强：发送失败计 `_stream_seq_gaps[stream]`；控制帧统计 `_max_control_gap_s` 与 `_control_seq_gaps`（控制 seq 缺口）。
+5. 新增 `EdgeLinkRuntime.data_quality` property，输出 qualitySummary：`streams`（rgb/depth/lidar/imu/ego_state 五流 `frames/drops/drop_rate/seq_gaps`）、`clock_stalled_ms`、`control_frames`、`control_seq_gaps`、`barrier_miss`、`barrier_timeout`、`first_control_timeout`、`quality_flags`（九词受控词表去重保序）；`stats` 增 `frame_barrier/barrier_miss/barrier_timeout/quality_flags`。
+
+**B. S-B2 三态判定 INVALID（`eval_service/evaluation_engine.py`）**
+1. 新增常量 `VERDICT_PASSED/FAILED/INVALID`、`VERDICTS`、`INVALID_REASONS`（九词受控词表，与 HunterCore schema 对齐）、`KEY_QUALITY_STREAMS=("lidar","imu","rgb")`、`MAX_KEY_STREAM_DROP_RATE=0.001`、`MAX_STREAM_SEQ_GAP_RATE=0.01`。
+2. 新增 `derive_invalid_reasons(data_quality, vehicle_states, edge_control_frames=None)`：关键流无帧或丢帧率超 0.1% / 空车辆状态 → `stream_stalled`；控制帧 0 帧 → `control_starved`；`clock_stalled`/`clock_regressed`/`first_control_timeout`/`data_barrier_timeout`/`calibration_mismatch`/`barrier_miss` 直通；单流 seq 跳号率 >1% → `seq_gap`；`data_quality=None` 返回 `[]`（旧两态语义不变）。
+3. `SceneEvaluationResult` 增 `verdict`/`invalid_reasons`/`data_quality`（由 `passed` 推导缺省 `verdict`；`to_dict()` 写入三键）。`evaluate_scene(..., data_quality=None)`：INVALID 时强制 `passed=False`、等级 D，INVALID 不计入等级/pass_rate；`publish_results` 透传三键到 `build_sim_metrics`。
+4. `BatchEvaluator`：新增 `_valid_results()` 排除 INVALID；`overall_grade` 与旧 summary 键按有效场景计算；summary 增 `valid_scenes/invalid/invalid_scenes/invalid_reasons`，`results` 保留全量。
+
+**C. 平台契约 1.1.0（`cloud/sim_data_mapper.py`）**
+1. `SCHEMA_VERSION` 1.0.0 → **1.1.0**（对齐 HunterCore V1.30.0；schema `schema_version` 枚举兼容旧 1.0.0）。
+2. `SimStatusPayload` 增可选 `verdict`/`invalid_reasons`（`build_sim_status` 中为 None 时从 payload 移除，schema 不接受 null）；`_envelope`/`build_sim_status`/`build_sim_metrics` 增可选 `quality`（仅非 None 写顶层 `"quality"`）。
+3. `build_sim_metrics` 增可选 `verdict`/`invalid_reasons`/`data_quality`/`quality`（仅非 None 写入 payload，旧键集不变）。
+4. `replay_bundle.py` manifest 增 `verdict`/`invalid_reasons`/`data_quality` 三键（evaluation 非 dict 时降级 `None/[]/{}`）。
+5. `platform_adapter/executor.py`：`_evaluate` 读取 `edge_link.data_quality`（dict 才用）传 `evaluate_scene`；`_complete_instance` 结果体增 `verdict`/`invalid_reasons`；`_publish` 透传四参数；`_maybe_upload_on_failure` 合并三键。
+
+### 验证
+
+- 全量 `pytest -q`：**2050 passed**（V3.11.0 基线 2014 → 新增 36 项），行覆盖 **84.85%**（门禁 fail_under=80）；`flake8 src tests`、`mypy src/hunter_sim`（strict，97 个源文件）全绿。
+- 新增专项守卫 `tests/test_v3120_frame_barrier_verdict.py`（36 项）：帧屏障设置/运行时 7 项（`meta.step_id` 打标、显式 step_id、barrier_miss 保持上一控制并计数、无已应用控制时刹停、连续 miss 超时刹停并 PAUSED、barrier 关闭保持旧行为）、`data_quality` 6 项（结构、受控词表、clock_regressed、clock_stalled、发送失败 seq_gap、control_seq_gaps、first_control_timeout）、`derive_invalid_reasons` 9 项、`evaluate_scene` verdict 4 项、`BatchEvaluator` INVALID 汇总 2 项、`sim_data_mapper` 1.1.0 5 项（版本号/旧键集不变/新字段写入）、`executor` quality 透传 2 项。
+- 回归适配：`tests/test_v3110_replay_bundle.py`（`sim_contract` 1.1.0 + manifest 三键断言）、`tests/test_v390_edge_link_viz.py`（传感器信封 `meta` 增 `step_id` 后放宽精确相等断言）。
+- 契约对齐：HunterCore `scripts/verify_data_layer.py` 36 项全过。
+
+### 分发
+
+镜像 tag `hunter-sim:3.12.0`；`pyproject.toml` 版本 `3.12.0`。
+
+### 向后兼容与行为变化
+
+- **默认行为不变**：`EDGE_LINK_FRAME_BARRIER=false`（默认关）时控制帧处理、看门狗语义与 V3.11.0 一致；`EDGE_LINK_ENABLED=false` 时完全不受影响。
+- `data_quality=None`（旧调用/非 SIL 路径）时 `evaluate_scene` 保持二态，`verdict` 由 `passed` 推导、`invalid_reasons=[]`；非 None 才可能判 INVALID。
+- 契约 1.1.0 新字段全部可选：`sim_status` 无质量数据时不写 `verdict`/`invalid_reasons` 键（旧键集不变），`sim_metrics` 不写 `verdict`/`invalid_reasons`/`data_quality`，信封不写顶层 `quality`——旧版平台可照常消费。
+- **行为变化**：① 传感器/自车信封 `meta` 统一增 `step_id`（车端 v0.5.0 起读 `meta.step_id`，旧车端忽略多余键但 `edge_link` 帧屏障对齐依赖该字段）；② SIL_EDGE 下评估接入 `data_quality`，链路质量差（关键流丢帧率 >0.1%、seq 跳号率 >1%、控制/时钟异常）会判 `INVALID` 而非 `FAILED`，`BatchEvaluator` 的通过率分母只含有效场景；③ barrier 开启后连续 miss 超 `sim_lag_timeout_ms` 会以 `PAUSED` 刹停（非 fatal，恢复控制步序后可继续）。
+
+### 文档同步明细
+
+- `README.md`：当前版本 → 3.12.0 并追加 V3.12.0 摘要；数据面契约表补契约 1.1.0 说明；`EDGE_LINK_` 配置行补 `sim_lag_timeout_ms`/`frame_barrier`；门禁基线 → 2050 passed / 84.85%。
+- `user_manual.md`：版本头 → V3.12.0；§5.9 配置表补 `EDGE_LINK_FRAME_BARRIER`；新增 §5.17 数据质量与三态判定；FAQ 增 INVALID 与帧屏障问答。
+- `deployment_and_operations.md`：版本头 → V3.12.0；新增 `### V3.11.0 → V3.12.0` 升级章节；真 SIL 排障速查表补 INVALID / barrier_timeout 行。
+- `docs/单机部署指南.md`：版本头 → V3.12.0；真 SIL 配置与故障速查表补帧屏障/INVALID 行。
+- `.env.example`：EDGE_LINK 注释区补 `EDGE_LINK_FRAME_BARRIER=false` 说明。
+- `pyproject.toml`：`version` 3.11.0 → **3.12.0**。
