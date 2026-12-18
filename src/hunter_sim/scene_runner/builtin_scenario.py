@@ -365,6 +365,8 @@ class _SensorFrame:
     height: int = 0
     accel: tuple[float, float, float] = (0.0, 0.0, 0.0)
     gyro: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    # V3.12.1（M3）：采集时刻的仿真步进序号（编码线程透传到 edge_link 上行）
+    step_id: Optional[int] = None
 
     def as_measurement(self) -> Any:
         """还原为 converter / ROS 桥可直接读取的轻量对象。"""
@@ -492,6 +494,9 @@ class BuiltinScenario(CustomScenarioBase):
         self._edge_reverse: bool = False
         self._edge_watchdog_stale: bool = False
         self._edge_control_frames: int = 0
+        # V3.12.1（M3）：当前 tick 的权威步进序号（由 tick 按 (timestamp, delta) 派生，
+        # 随传感器帧透传到 edge_link meta.step_id，不再由 edge_link 硬编码 50Hz 反推）
+        self._step_id: Optional[int] = None
         self._edge_stale_frames: int = 0
         self._edge_last_linear_x: float = 0.0
         self._edge_last_angular_z: float = 0.0
@@ -875,7 +880,14 @@ class BuiltinScenario(CustomScenarioBase):
         if self._control_driver is not None:
             # V3.9.0 真 SIL：自车由车端 /cmd_vel 驱动，脚本确定性控制完全让位
             # V3.11.0：同步广播仿真时钟（timestamp = tick_count × 固定步长）
-            self._apply_edge_control(delta_seconds, timestamp)
+            # V3.12.1（M3）：本 tick 权威 step_id（与 runner 后置 tick_count 对齐）
+            step_id = (
+                int(round(float(timestamp) / float(delta_seconds))) + 1
+                if delta_seconds and delta_seconds > 0.0
+                else None
+            )
+            self._step_id = step_id
+            self._apply_edge_control(delta_seconds, timestamp, step_id)
         else:
             self._apply_ego_manual_speed(delta_seconds)
         self._advance_scripted_walkers(delta_seconds)
@@ -3638,7 +3650,7 @@ class BuiltinScenario(CustomScenarioBase):
         if not self._frame_accepting:
             return
         try:
-            frame = _frame_of(stream, data)
+            frame = _frame_of(stream, data, step_id=self._step_id)
         except Exception as exc:  # noqa: BLE001  单帧抽取异常不得冒泡到 CARLA
             self._warn_frame_error("extract", stream, exc)
             return
@@ -3678,7 +3690,9 @@ class BuiltinScenario(CustomScenarioBase):
             except queue.Empty:
                 continue
             try:
-                self._dispatch_sensor_data(frame.stream, frame.as_measurement())
+                self._dispatch_sensor_data(
+                    frame.stream, frame.as_measurement(), step_id=frame.step_id
+                )
             except Exception as exc:  # noqa: BLE001  单帧异常不得中断编码线程
                 self._warn_frame_error("dispatch", frame.stream, exc)
             finally:
@@ -3780,7 +3794,9 @@ class BuiltinScenario(CustomScenarioBase):
                     break
             started = time.perf_counter()
             try:
-                self._dispatch_sensor_data(frame.stream, frame.as_measurement())
+                self._dispatch_sensor_data(
+                    frame.stream, frame.as_measurement(), step_id=frame.step_id
+                )
             except Exception as exc:  # noqa: BLE001
                 self._warn_frame_error("overview", frame.stream, exc)
             finally:
@@ -3922,12 +3938,15 @@ class BuiltinScenario(CustomScenarioBase):
         suffix = f" (+{suppressed - 1} suppressed)" if suppressed > 1 else ""
         logger.warning(f"Sensor frame {stage} failed ({stream}): {exc}{suffix}")
 
-    def _dispatch_sensor_data(self, stream: str, data: Any) -> None:
+    def _dispatch_sensor_data(
+        self, stream: str, data: Any, step_id: Optional[int] = None
+    ) -> None:
         """实际分发逻辑（拆分便于单测直接调用）。
 
         V3.8.18 时钟统一：``ts`` 为 CARLA 仿真经过秒（仅供 FrameHub fps
         滑窗/面板仿真时刻列）；mcap 的 ``log_time_ns`` 改用墙钟 epoch ns，
         离线 bag 工具才能按真实时间轴回放；仿真经过秒另存消息 meta。
+        V3.12.1（M3）：``step_id`` 透传到 edge_link 上行信封 meta.step_id。
         """
         ts = float(getattr(data, "timestamp", 0.0)) or time.time()
         wall_ts = time.time()
@@ -4007,6 +4026,7 @@ class BuiltinScenario(CustomScenarioBase):
                     "height": encoded.height,
                     "frame_id": frame_id,
                 },
+                step_id=step_id,
             )
             return
 
@@ -4051,6 +4071,7 @@ class BuiltinScenario(CustomScenarioBase):
                     "height": height,
                     "frame_id": frame_id,
                 },
+                step_id=step_id,
             )
             return
 
@@ -4077,6 +4098,7 @@ class BuiltinScenario(CustomScenarioBase):
                     "encoding": "xyzI",
                     "frame_id": frame_id,
                 },
+                step_id=step_id,
             )
             return
 
@@ -4101,6 +4123,7 @@ class BuiltinScenario(CustomScenarioBase):
                 log_time_ns,
                 json.dumps({"accel": list(accel), "gyro": list(gyro)}).encode("utf-8"),
                 {"encoding": "json", "frame_id": frame_id},
+                step_id=step_id,
             )
 
     def _feed_edge_link(
@@ -4110,6 +4133,7 @@ class BuiltinScenario(CustomScenarioBase):
         wall_ts_ns: int,
         payload: bytes,
         meta: dict[str, Any],
+        step_id: Optional[int] = None,
     ) -> None:
         """把已编码的传感器产物馈送到 EdgeLink 上行（V3.9.0 真 SIL）。
 
@@ -4117,10 +4141,13 @@ class BuiltinScenario(CustomScenarioBase):
         调用，只做 Kafka send，不碰 CARLA。未装配 sink / 空载荷 / 发送异常均
         跳过（限频与丢帧计数由 EdgeLinkRuntime 内部负责），不得影响仿真与录制。
         环视流（overview）仅可视化，不在此馈送。
+        V3.12.1（M3）：``step_id`` 写入 meta.step_id（采集 tick 的权威步进序号）。
         """
         sink = self._edge_link_sink
         if sink is None or not payload:
             return
+        if step_id is not None:
+            meta = {**meta, "step_id": int(step_id)}
         try:
             sink(stream, sim_ts, wall_ts_ns, payload, meta)
         except Exception as exc:  # noqa: BLE001  上行失败不阻断仿真
@@ -4290,12 +4317,15 @@ class BuiltinScenario(CustomScenarioBase):
         return world.spawn_actor(blueprint, transform)
 
 
-def _frame_of(stream: str, data: Any) -> _SensorFrame:
+def _frame_of(
+    stream: str, data: Any, step_id: Optional[int] = None
+) -> _SensorFrame:
     """把 CARLA 测量对象抽取为可跨线程的不可变载荷（数据在此一次性拷贝）。
 
     Args:
         stream: 流名（``rgb`` / ``depth`` / ``lidar`` / ``imu`` / ``overview``）。
         data: CARLA 传感器测量对象（或单测桩）。
+        step_id: 采集时刻的仿真步进序号（V3.12.1 M3，可缺省）。
 
     Returns:
         仅含基本类型的帧载荷。
@@ -4303,18 +4333,21 @@ def _frame_of(stream: str, data: Any) -> _SensorFrame:
     ts = float(getattr(data, "timestamp", 0.0)) or time.time()
     if stream in (STREAM_RGB, STREAM_DEPTH, STREAM_OVERVIEW):
         raw, width, height = BuiltinScenario._raw_image(data)
-        return _SensorFrame(stream=stream, ts=ts, payload=raw, width=width, height=height)
+        return _SensorFrame(
+            stream=stream, ts=ts, payload=raw, width=width, height=height, step_id=step_id
+        )
     if stream == "lidar":
         points = _measurement_bytes(data)
-        return _SensorFrame(stream=stream, ts=ts, payload=points)
+        return _SensorFrame(stream=stream, ts=ts, payload=points, step_id=step_id)
     if stream == "imu":
         return _SensorFrame(
             stream=stream,
             ts=ts,
             accel=_vec3(getattr(data, "accelerometer", None)),
             gyro=_vec3(getattr(data, "gyroscope", None)),
+            step_id=step_id,
         )
-    return _SensorFrame(stream=stream, ts=ts)
+    return _SensorFrame(stream=stream, ts=ts, step_id=step_id)
 
 
 def _measurement_bytes(data: Any) -> bytes:

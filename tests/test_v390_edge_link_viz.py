@@ -1323,12 +1323,16 @@ class TestSessionSignalling:
         assert base64.b64decode(envelope["payload_b64"]) == payload
 
     def test_seq_is_monotonic_across_streams(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """V3.12.1（H1）：seq 按流独立单调递增（车端按流求缺口）。"""
         clock = _Clock()
         link, producer = _make_link(clock, monkeypatch)
         link.publish_sensor("rgb", 0.0, 0, b"a")
         clock.advance(0.2)
-        link.publish_sensor("lidar", 0.2, 0, b"b")
-        assert [item["seq"] for item in _envelopes(producer)] == [1, 2]
+        link.publish_sensor("rgb", 0.2, 0, b"b")
+        link.publish_sensor("lidar", 0.2, 0, b"c")
+        envelopes = _envelopes(producer)
+        assert [item["seq"] for item in envelopes if item["stream"] == "rgb"] == [1, 2]
+        assert [item["seq"] for item in envelopes if item["stream"] == "lidar"] == [1]
 
 
 class TestSendFailurePaths:
@@ -1349,8 +1353,9 @@ class TestSendFailurePaths:
         assert link.publish_sensor("rgb", 0.0, 0, b"a") is False
         stats = link.stats
         assert stats["send_errors"] == 1
-        # 已计入发送计数（限频样本已记），但失败不阻断仿真
-        assert stats["sensor_sent"]["rgb"] == 1
+        # V3.12.1（M2）：发送失败不计入已发送，计入 drops（不产生 seq 缺口）
+        assert stats["sensor_sent"].get("rgb", 0) == 0
+        assert stats["sensor_send_failed"]["rgb"] == 1
 
     def test_circular_envelope_counted_as_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         link, _producer = _make_link(_Clock(), monkeypatch)

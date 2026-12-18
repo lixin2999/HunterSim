@@ -82,6 +82,8 @@ KEY_QUALITY_STREAMS = ("lidar", "imu", "rgb")
 MAX_KEY_STREAM_DROP_RATE = 0.001
 #: 单流 seq 跳号率门槛（目标初值 1%）
 MAX_STREAM_SEQ_GAP_RATE = 0.01
+#: 车端回传时钟停滞阈值（V3.12.1 H2）：超此值判 clock_stalled
+EDGE_CLOCK_STALLED_MS = 1000.0
 
 
 def _nonneg_int(value: Any) -> Optional[int]:
@@ -108,15 +110,18 @@ def derive_invalid_reasons(
     vehicle_states: list[dict[str, Any]],
     edge_control_frames: Optional[int] = None,
 ) -> list[str]:
-    """由数据质量摘要推导 INVALID 原因（规范 §7.2，V3.12.0）。
+    """由数据质量摘要推导 INVALID 原因（规范 §7.2，V3.12.0；V3.12.1 H2/H4 修订）。
 
     判据映射：
-    ① 关键传感器流（lidar/imu/rgb）任一整场无帧或丢帧率 > 0.1% → ``stream_stalled``；
+    ① 关键传感器流（lidar/imu/rgb）**至少一路**整场有帧且丢帧率 ≤ 0.1%
+       才算有效；全部关键流都无效/缺失 → ``stream_stalled``（H4）；
     ② 控制帧整场 0 帧 / quality_flags 带 ``control_starved`` → ``control_starved``；
     ③ ``clock_stalled`` / ``clock_regressed`` 标记直通；
-    ④ ``first_control_timeout`` / ``barrier_timeout`` / ``calibration_mismatch`` 直通；
-    ⑤ 单流 seq 跳号率 > 1% → ``seq_gap``；
-    ⑥ 评估必需输入缺失（车辆状态帧为空）→ ``stream_stalled``。
+    ④ ``first_control_timeout`` / ``data_barrier_timeout`` / ``calibration_mismatch`` 直通；
+    ⑤ 单流 seq 跳号率 > 1% → ``seq_gap``（本端 streams + 车端 edge_side）；
+    ⑥ 评估必需输入缺失（车辆状态帧为空）→ ``stream_stalled``；
+    ⑦ 车端回传 ``edge_side``（H2）：``clock_stalled_ms`` 超阈 → ``clock_stalled``；
+       各流 ``seq_gaps`` 比例超阈 → ``seq_gap``；``quality_flags`` 受控词直通。
 
     ``data_quality=None`` 时仅保留 ⑥ 之外的判定不作质量裁决（返回空列表，
     由调用方保持存量 PASSED/FAILED 语义）；空列表表示数据有效性满足。
@@ -165,6 +170,7 @@ def derive_invalid_reasons(
     streams = data_quality.get("streams")
     if isinstance(streams, dict):
         key_streams_present = False
+        key_stream_ok = False
         for name, raw in streams.items():
             if not isinstance(raw, dict):
                 continue
@@ -177,12 +183,12 @@ def derive_invalid_reasons(
                 drop_rate = drops / total if total > 0 else 0.0
             if name in KEY_QUALITY_STREAMS:
                 key_streams_present = True
-                if frames <= 0 or drop_rate > MAX_KEY_STREAM_DROP_RATE:
-                    _add("stream_stalled")
+                if frames > 0 and drop_rate <= MAX_KEY_STREAM_DROP_RATE:
+                    key_stream_ok = True
             if total > 0 and gaps > 0 and (gaps / total) > MAX_STREAM_SEQ_GAP_RATE:
                 _add("seq_gap")
-        if not key_streams_present:
-            # ⑥ 关键流全部缺失（只有非关键流或 streams 为空）
+        # V3.12.1（H4）：关键流「至少一路」有效即不判 stream_stalled
+        if not key_streams_present or not key_stream_ok:
             _add("stream_stalled")
     else:
         # 无 streams 明细时回退 quality_flags 直通
@@ -190,6 +196,27 @@ def derive_invalid_reasons(
             _add("stream_stalled")
         if "seq_gap" in flags:
             _add("seq_gap")
+
+    # ⑦ 车端回传链路质量（V3.12.1 H2）：加入数据质量/INVALID 判据
+    edge_side = data_quality.get("edge_side")
+    if isinstance(edge_side, dict):
+        edge_clock_ms = _nonneg_float(edge_side.get("clock_stalled_ms"))
+        if edge_clock_ms is not None and edge_clock_ms > EDGE_CLOCK_STALLED_MS:
+            _add("clock_stalled")
+        edge_recv = edge_side.get("recv")
+        if isinstance(edge_recv, dict):
+            for raw in edge_recv.values():
+                if not isinstance(raw, dict):
+                    continue
+                recv = _nonneg_int(raw.get("recv")) or 0
+                gaps = _nonneg_int(raw.get("seq_gaps")) or 0
+                denom = recv if recv > 0 else gaps
+                if gaps > 0 and denom > 0 and (gaps / denom) > MAX_STREAM_SEQ_GAP_RATE:
+                    _add("seq_gap")
+        edge_flags = edge_side.get("quality_flags")
+        if isinstance(edge_flags, (list, tuple, set)):
+            for flag in edge_flags:
+                _add(str(flag))
     return reasons
 
 
@@ -451,7 +478,7 @@ class SceneEvaluationResult:
 
     Attributes:
         scene_id: 场景 ID。
-        grade: 评估等级。
+        grade: 评估等级（V3.12.1 H5：INVALID 时按规范 §7.2 置 None）。
         safety: 安全指标。
         efficiency: 效率指标。
         comfort: 舒适性指标。
@@ -469,7 +496,7 @@ class SceneEvaluationResult:
     """
 
     scene_id: str
-    grade: EvalGrade
+    grade: Optional[EvalGrade]
     safety: SafetyMetrics
     efficiency: EfficiencyMetrics
     comfort: ComfortMetrics
@@ -494,7 +521,7 @@ class SceneEvaluationResult:
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "scene_id": self.scene_id,
-            "grade": self.grade.value,
+            "grade": self.grade.value if self.grade is not None else None,
             "passed": self.passed,
             "verdict": self.verdict,
             "invalid_reasons": list(self.invalid_reasons),
@@ -736,7 +763,12 @@ class EvaluationEngine:
             if invalid_reasons:
                 verdict = VERDICT_INVALID
                 passed = False
-        grade = EvalGrade.S if passed else EvalGrade.D
+        # V3.12.1（H5）：INVALID 时按规范 §7.2 置 grade=None（不计入等级/通过率分母）
+        grade: Optional[EvalGrade]
+        if verdict == VERDICT_INVALID:
+            grade = None
+        else:
+            grade = EvalGrade.S if passed else EvalGrade.D
 
         return SceneEvaluationResult(
             scene_id=scene_id,
@@ -792,7 +824,7 @@ class EvaluationEngine:
                 scene_id=scene_id,
                 seq=seq_metrics,
                 ts=_time.time(),
-                grade=result.grade.value,
+                grade=(result.grade.value if result.grade is not None else None),
                 passed=result.passed,
                 safety=result.safety.to_dict(),
                 efficiency=result.efficiency.to_dict(),

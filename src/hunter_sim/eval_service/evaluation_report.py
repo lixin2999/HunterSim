@@ -149,7 +149,8 @@ class EvaluationReportGenerator:
             },
             "success_criteria": result.success_criteria,
             "events": result.events,
-            "grade": result.grade.value,
+            # V3.12.1（H5）：INVALID 时 grade 为 None（规范 §7.2），报告保留 null
+            "grade": result.grade.value if result.grade is not None else None,
         }
 
     def generate_scene_report(

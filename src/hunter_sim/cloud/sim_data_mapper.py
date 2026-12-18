@@ -284,7 +284,7 @@ def build_sim_metrics(
     scene_id: str,
     seq: int,
     ts: float,
-    grade: str,
+    grade: Optional[str],
     passed: bool,
     safety: dict[str, Any],
     efficiency: dict[str, Any],
@@ -308,7 +308,7 @@ def build_sim_metrics(
         scene_id: 场景 ID。
         seq: 消息序号。
         ts: Unix 时间戳（秒）。
-        grade: 评估等级（S/A/B/C/D）。
+        grade: 评估等级（S/A/B/C/D；V3.12.1 H5：INVALID 时为 None 不写入 payload）。
         passed: 是否通过。
         safety: 安全指标字典。
         efficiency: 效率指标字典。
@@ -328,7 +328,6 @@ def build_sim_metrics(
         符合方案 §5.4 sim_metrics 格式的 dict 消息。
     """
     payload: dict[str, Any] = {
-        "grade": grade,
         "passed": passed,
         "safety": safety,
         "efficiency": efficiency,
@@ -336,6 +335,9 @@ def build_sim_metrics(
         "task": {**task, "takeover_required": takeover_required},
         "success_criteria_result": success_criteria_result,
     }
+    # V3.12.1（H5）：grade 仅在非 None 时写入（INVALID 场景无等级）
+    if grade is not None:
+        payload["grade"] = grade
     # V3.11.0 三组拆分指标（无数据时不写入，旧版平台兼容）
     if safety_rules is not None:
         payload["safety_rules"] = safety_rules

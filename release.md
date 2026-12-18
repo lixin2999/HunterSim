@@ -5737,3 +5737,76 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `docs/单机部署指南.md`：版本头 → V3.12.0；真 SIL 配置与故障速查表补帧屏障/INVALID 行。
 - `.env.example`：EDGE_LINK 注释区补 `EDGE_LINK_FRAME_BARRIER=false` 说明。
 - `pyproject.toml`：`version` 3.11.0 → **3.12.0**。
+
+---
+
+## V3.12.1 — 三端审查整改：帧屏障/seq/快照口径修复 + 车端 quality 闭环（H1/H2/H3/H4/H5/H6/M1/M2/M3）
+
+**发布日期**：2026-12-17
+**版本定位**：问题修复（patch）。按三端代码审查逐项修复 HunterSim 项 H1–H6 / M1–M3（M6 测试补齐），并补齐 **H2 车端 `quality` 闭环**（消费 `edge_control.quality` 并入 `data_quality`/INVALID 判据，对齐 HunterCore V1.30.1 / HunterEdge V0.5.1）。默认行为与 V3.12.0 保持一致（`EDGE_LINK_ENABLED=false`、`EDGE_LINK_FRAME_BARRIER=false` 时脚本自车与旧车端不受影响）。
+
+### 根因 / 背景（本次审查发现的问题）
+
+| 编号 | 问题 | 后果 |
+|------|------|------|
+| H1 | 传感器上行 `seq` 全局单调（全部流共用一个计数器） | 与接口规范 §5.2「单流单调递增」不符，车端按流统计 `seq_gaps` 会把跨流跳变误记缺口 |
+| H2 | 评估未消费车端回传的 `edge_control.quality` | 车端侧解码失败/限频/时钟停滞/seq 缺口在评估侧不可见，INVALID 判据只剩仿真本端视角 |
+| H3 | `data_quality` 每 tick 随墙钟实时计算、未启用流也输出 | 收尾耗时污染评估读到的快照；未启用流被当成「无帧」误判 `stream_stalled` |
+| H4 | 关键流判据要求 lidar/imu/rgb **全部**有效 | 单路关键流异常被放大为整场 INVALID |
+| H5 | INVALID 时仍给出 `grade=D` | 与规范 §7.2「INVALID 不算等级」矛盾，平台/报告会把数据坏掉的一跑记为 D 档 |
+| H6 | 帧屏障只在下行收到控制帧时判落后，tick 本身不等待 | 控制帧晚到一步即绕过屏障，屏障无法真正对齐步序 |
+| M1 | 暂停/恢复（相邻 step 间隔远大于 tick 周期）被误判时钟停滞/看门狗/屏障超时 | 人工暂停后恢复直接 INVALID 或刹停 |
+| M2 | 限频用「上次成功发送时刻」且发送失败时已提交计数 | 失败后序号/计数与真实不符，重试被限频吞掉 |
+| M3 | `step_id` 缺失时硬编码 50Hz（`/0.02`）换算 | 非 50Hz 步长场景下 `meta.step_id` 漂移，屏障对齐错误 |
+
+### 变更
+
+**A. `cloud/edge_link.py`（H1/H2/H3/H6/M1/M2/M3）**
+1. **H1**：`_seq_by_stream: dict[str, int]` 取代单一 `_seq`，各流 `seq` 独立从 0 递增。
+2. **H2**：`_handle_control` 解析控制帧可选 `quality` 快照（`_parse_edge_quality`），暂存 `_edge_quality`/`_edge_quality_flags`；`data_quality` property 新增可选 `edge_side` 段（`recv`/`last_sim_ts`/`clock_stalled_ms`/`quality_flags` 9 词受控词表），并并入顶层 `quality_flags`。
+3. **H3**：新增 `freeze_quality()` 在 `stop()` 停止前冻结 `_final_quality` 快照（此后 `data_quality` 不再随墙钟变化）；`_seen_streams` 只输出实际发布过的流；`_data_quality_locked` 优先返回冻结态。
+4. **H6**：新增 `_control_cond = threading.Condition(self._lock)`；`step()` 在屏障开启且本 tick 尚无满足步序的控制帧时做**每 tick 有界门控等待**（`_handle_control` 收到新帧唤醒，超时按看门狗刹停）。
+5. **M1**：`_RESUME_GAP_MIN_S=1.0`、`_RESUME_GRACE_MIN_S=1.0`——相邻 `step()` 墙钟间隔超过 `max(1.0, 10×步长)` 视为暂停后恢复：重置时钟基线（`_last_advance_wall`/`_barrier_miss_since_wall`）、置恢复宽限窗口（期间不计时钟停滞/屏障超时），`_suppress_control_gap_once`/`_watchdog_tripped_any` 抑制一次性控制间隔误判。
+6. **M2**：限频节流改用 `_last_attempt_ts`（上次尝试时刻）；发送**成功**后才提交 `_sent_counts`/`seq`，失败计 `_send_failures` 并计入 drops。
+7. **M3**：`_step_delta_s` 记录 `step()` 实际 `delta_seconds`，显式 `step_id` 缺失时按实际步长回退换算（不再硬编码 `/0.02`）；`scene_runner/builtin_scenario.py` 透传 `step_id`（显式传入则写入 `meta.step_id`，缺失则不写该键）。
+8. **L3 写入约定**：`executor.py` 评估回传始终写 `invalid_reasons`（无原因 `[]`）与 `quality`（`data_quality` 快照）；`_evaluate` 前调用 `freeze_quality()`（H3），收尾耗时不影响停滞判定。
+
+**B. `eval_service/evaluation_engine.py` + `evaluation_report.py`（H2/H4/H5）**
+1. **H2**：新增 `EDGE_CLOCK_STALLED_MS = 1000.0`；`derive_invalid_reasons` 消费 `data_quality["edge_side"]`：`clock_stalled_ms > 1000` → `clock_stalled`；各流 `seq_gaps / recv`（`recv=0` 时分母取 gaps）> 1% → `seq_gap`；`quality_flags` 受控词直通。
+2. **H4**：关键流判据改为「lidar/imu/rgb **至少一路**有帧且丢帧率 ≤ 0.1% 即有效」（`key_stream_ok`），全部关键流无效/缺失才判 `stream_stalled`。
+3. **H5**：`SceneEvaluationResult.grade: Optional[EvalGrade]`，INVALID 时 `grade=None`；`to_dict()` 与 `evaluation_report` 输出 `"grade": None`；`build_sim_metrics` 写 `"grade": None`。
+
+**C. `cloud/sim_data_mapper.py` + `platform_adapter/executor.py`（H5/H2 透传）**
+1. `build_sim_metrics` 的 `grade` 仅非 None 写入有效等级，None 写 `null`。
+2. `executor` 结果体 `grade=... if not None`、上报 `"grade": evaluation.get("grade") or ""`（INVALID 不伪造等级）。
+
+**D. 测试（M6）**
+- `tests/test_v3120_frame_barrier_verdict.py`（+263 行）：屏障门控等待（H6）、发送失败计 drops 不记 seq_gap（M2）、只输出已见流（H3）、`freeze_quality` 忽略收尾耗时（H3）、车端 `edge_side` 并入（H2）、暂停恢复不判 INVALID（M1）、看门狗间隔判 `control_starved`、`step_id` 回退按实际步长（M3）、全部关键流无效才是 `stream_stalled`（H4）、`edge_side` 判据（H2）、`sim_metrics` INVALID 不写 grade（H5）、`builtin_scenario` 透传/省略 `step_id`。
+- `tests/test_v390_edge_control.py`（+18 行）、`tests/test_v3110_clock_contract.py`（4 行）、`tests/test_v390_edge_link_viz.py`（13 行）：适配单流 `seq` 与信封新字段。
+
+### 验证
+
+- 全量 `pytest tests -q`：**2062 passed**（V3.12.0 基线 2050 → 净增 12 项；93 warnings）；`tests/test_settings_env.py` 19 passed。
+- `flake8 src tests`：**0 告警**；`mypy src/hunter_sim`（strict）：**97 个源文件 0 错误**。
+- 契约对齐：HunterCore `scripts/verify_data_layer.py` **37 项全过**（含新增 `edge_side`/三态门禁）、`verify_infra.py` 全过；HunterCore scene-service `app/tests` 556 passed、data-analytics `app/tests` 129 passed。
+
+### 分发
+
+镜像 tag `hunter-sim:3.12.1`；`pyproject.toml` 版本 `3.12.1`。
+
+### 向后兼容与行为变化
+
+- **默认行为不变**：`EDGE_LINK_ENABLED=false` 时与 V3.12.0 一致；`EDGE_LINK_FRAME_BARRIER=false` 时屏障不生效（H6 门控等待仅在屏障开启时启用）。
+- **INVALID 不再给等级**：`verdict=INVALID` 时 `grade` 由 `"D"` 改为 `null`（对齐规范 §7.2 与 HunterCore V1.30.1）；下游若把 `grade` 当必填字符串消费需容忍 `null`。
+- **旧车端（不带 `quality`）行为不变**：`edge_side` 仅在收到车端 `quality` 时出现；HunterEdge V0.5.1 正常帧按 1Hz 节流携带快照（累计计数，latest-wins 不丢计数）。
+- **关键流判据放宽**：单关键流异常不再自动 INVALID（全部关键流无效才判 `stream_stalled`），同时新增 `edge_side.clock_stalled_ms`/`seq_gaps` 判据。
+- **告警影响**：传感器信封 `seq` 改为单流递增后，依赖旧全局单调 `seq` 的外部消费方需按 `stream` 分桶统计。
+
+### 文档同步明细
+
+- `pyproject.toml`：`version` 3.12.0 → **3.12.1**。
+- `README.md`：当前版本 → 3.12.1 并追加 V3.12.1 摘要；契约说明补 INVALID `grade=null`/`edge_side`；门禁基线 → 2062 passed（flake8/mypy 已重跑）。
+- `user_manual.md`：版本头 → V3.12.1；§5.17 补 V3.12.1 口径（H1–H6/M1–M3）；FAQ 增 INVALID grade null 与暂停恢复/屏障门控问答。
+- `deployment_and_operations.md`：版本头 → V3.12.1；新增 `### V3.12.0 → V3.12.1` 升级章节；真 SIL 排障速查表补 `edge_side`/grade null 行。
+- `docs/单机部署指南.md`：版本头 → V3.12.1；真 SIL 配置项补 V3.12.1 行为说明与验收条目。
+- `.env.example`：本次无新增环境变量（H1–M3 为内部语义修复，H6/M1 常量为代码内置），无须改动。

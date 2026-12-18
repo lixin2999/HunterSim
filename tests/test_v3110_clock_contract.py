@@ -429,7 +429,9 @@ class TestScenarioControlClock:
         monkeypatch.setattr(scenario, "_warn_ego_speed_stuck", lambda: None)
         monkeypatch.setattr(scenario, "_reapply_post_spawn_controls_once", lambda: None)
         scenario.tick(None, 2.0, 0.02)
-        assert calls == [(0.02, 2.0, 100)]
+        # V3.12.1（M3）：tick 内权威 step_id = round(timestamp/delta) + 1
+        # （与 runner 后置 _step_id = tick_count 对齐，传感器帧同步透传）
+        assert calls == [(0.02, 2.0, 101)]
 
 
 # ─── SceneRunnerService 时钟装配 ─────────────────────────────────────────────

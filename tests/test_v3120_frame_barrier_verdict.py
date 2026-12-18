@@ -21,6 +21,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -154,6 +156,8 @@ def _control_frame(
     sim_ts: Optional[float] = None,
     step_id: Optional[int] = None,
     linear_x: float = 1.5,
+    quality: Optional[dict[str, Any]] = None,
+    quality_flags: Optional[list[str]] = None,
 ) -> bytes:
     frame: dict[str, Any] = {
         "linear_x": linear_x,
@@ -165,6 +169,10 @@ def _control_frame(
         frame["sim_ts"] = sim_ts
     if step_id is not None:
         frame["step_id"] = step_id
+    if quality is not None:
+        frame["quality"] = quality
+    if quality_flags is not None:
+        frame["quality_flags"] = quality_flags
     return json.dumps(frame).encode("utf-8")
 
 
@@ -364,6 +372,42 @@ class TestFrameBarrierRuntime:
         assert res.linear_x == pytest.approx(3.0)
         assert link.stats["barrier_miss"] == 0
 
+    def test_barrier_gate_waits_for_control_frame(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """V3.12.1（H6）：step() 内每 tick 有界门控等待，控制帧追上后立即应用。"""
+        clock = _Clock()
+        link, _prod = _make_link(
+            clock, monkeypatch, ego=_Ego(), frame_barrier=True, sim_lag_timeout_ms=500
+        )
+        link.step(0.02, sim_time=0.02, step_id=1)
+        link._handle_control(  # noqa: SLF001
+            _control_frame(1, sim_ts=0.02, step_id=1, linear_x=1.5)
+        )
+        link.step(0.02, sim_time=0.04, step_id=2)
+        assert link.publish_sensor("lidar", 0.06, 10, b"abc") is True  # published=3
+        link._handle_control(  # noqa: SLF001
+            _control_frame(2, sim_ts=0.06, step_id=2, linear_x=2.0)
+        )
+
+        def _deliver() -> None:
+            time.sleep(0.05)
+            link._handle_control(  # noqa: SLF001
+                _control_frame(3, sim_ts=0.08, step_id=4, linear_x=2.5)
+            )
+
+        timer = threading.Timer(0.0, _deliver)
+        timer.start()
+        started = time.monotonic()
+        res = link.step(0.02, sim_time=0.08, step_id=4)
+        elapsed = time.monotonic() - started
+        timer.join()
+        assert res is not None and res.stale is False
+        assert res.linear_x == pytest.approx(2.5)
+        # 等待被新控制帧唤醒，而不是等满 sim_lag_timeout_ms
+        assert elapsed < 0.4
+        assert link.stats["barrier_timeout"] is False
+
 
 # ─── S-B2 data_quality 摘要 ──────────────────────────────────────────────────
 
@@ -385,10 +429,11 @@ class TestDataQuality:
             "first_control_timeout",
             "quality_flags",
         }
-        assert set(quality["streams"]) == {"rgb", "depth", "lidar", "imu", "ego_state"}
+        # V3.12.1（H3）：只输出已见流；未启动未发送任何流时不误判 stream_stalled
+        assert quality["streams"] == {}
         assert quality["control_frames"] == 0
         assert "control_starved" in quality["quality_flags"]
-        assert "stream_stalled" in quality["quality_flags"]
+        assert "stream_stalled" not in quality["quality_flags"]
         assert set(quality["quality_flags"]) <= INVALID_REASONS
 
     def test_clock_regressed_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -399,18 +444,25 @@ class TestDataQuality:
         assert "clock_regressed" in link.data_quality["quality_flags"]
 
     def test_clock_stalled_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """V3.12.1（M1）：持续 step 但仿真时钟冻结 → clock_stalled。"""
         clock = _Clock()
         link, _prod = _make_link(clock, monkeypatch, ego=_Ego(), watchdog_ms=500)
         link.step(0.02, sim_time=0.0, step_id=0)
-        clock.advance(2.0)
-        link.step(0.02, sim_time=0.02, step_id=1)
+        # 相邻 step 墙钟间隔 0.6s < 1.0s（不触发暂停恢复），累计 2.4s 仿真时钟未动
+        for _ in range(4):
+            clock.advance(0.6)
+            link.step(0.02, sim_time=0.0, step_id=0)
         quality = link.data_quality
-        assert quality["clock_stalled_ms"] == pytest.approx(2000.0, abs=1.0)
+        assert quality["clock_stalled_ms"] == pytest.approx(2400.0, abs=1.0)
         assert "clock_stalled" in quality["quality_flags"]
 
-    def test_send_failure_counts_seq_gap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_send_failure_counts_drop_not_seq_gap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """V3.12.1（H1/M2）：发送失败计入 drops，不计已发送、不产生 seq 缺口。"""
         clock = _Clock()
         link, prod = _make_link(clock, monkeypatch, ego=_Ego())
+        original_send = prod.send
 
         def _boom(*_args: Any, **_kwargs: Any) -> None:
             raise RuntimeError("kafka down")
@@ -418,8 +470,16 @@ class TestDataQuality:
         prod.send = _boom  # type: ignore[method-assign]
         assert link.publish_sensor("lidar", 0.02, 10, b"abc") is False
         quality = link.data_quality
-        assert quality["streams"]["lidar"]["seq_gaps"] == 1
-        assert "seq_gap" in quality["quality_flags"]
+        assert quality["streams"]["lidar"]["frames"] == 0
+        assert quality["streams"]["lidar"]["drops"] == 1
+        assert quality["streams"]["lidar"]["seq_gaps"] == 0
+        assert "seq_gap" not in quality["quality_flags"]
+        # 恢复后首帧 seq 仍为 1（失败不消耗序号）
+        prod.send = original_send  # type: ignore[method-assign]
+        clock.advance(1.0)
+        assert link.publish_sensor("lidar", 0.02, 10, b"abc") is True
+        envelope = json.loads(prod.sent[-1][1].decode("utf-8"))
+        assert envelope["seq"] == 1
 
     def test_control_seq_gaps_counted(self, monkeypatch: pytest.MonkeyPatch) -> None:
         clock = _Clock()
@@ -444,6 +504,106 @@ class TestDataQuality:
         assert quality["first_control_timeout"] is True
         assert "first_control_timeout" in quality["quality_flags"]
 
+    def test_only_seen_streams_reported(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """V3.12.1（H3）：只输出实际发送过的流，未启用流不误判停滞。"""
+        clock = _Clock()
+        link, _prod = _make_link(clock, monkeypatch, ego=_Ego())
+        assert link.publish_sensor("lidar", 0.02, 10, b"abc") is True
+        quality = link.data_quality
+        assert set(quality["streams"]) == {"lidar"}
+        assert "stream_stalled" not in quality["quality_flags"]
+
+    def test_freeze_quality_ignores_shutdown_delay(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """V3.12.1（H3）：冻结快照后即使墙钟大幅推进（收尾耗时）也不判停滞。"""
+        clock = _Clock()
+        link, _prod = _make_link(clock, monkeypatch, ego=_Ego())
+        link.step(0.02, sim_time=0.02, step_id=1)
+        assert link.publish_sensor("lidar", 0.02, 10, b"abc") is True
+        frozen = link.freeze_quality()
+        assert "stream_stalled" not in frozen["quality_flags"]
+        clock.advance(30.0)
+        quality = link.data_quality
+        assert quality == frozen
+        assert "stream_stalled" not in quality["quality_flags"]
+
+    def test_edge_quality_sidecar_merged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """V3.12.1（H2）：车端回传 quality/quality_flags 并入 data_quality 与判据。"""
+        clock = _Clock()
+        link, _prod = _make_link(clock, monkeypatch, ego=_Ego())
+        link._handle_control(  # noqa: SLF001
+            _control_frame(
+                1,
+                sim_ts=0.0,
+                step_id=1,
+                quality={
+                    "recv": {"lidar": {"recv": 100, "drop": 3, "seq_gaps": 0}},
+                    "last_sim_ts": 0.0,
+                    "clock_stalled_ms": 1500.0,
+                },
+                quality_flags=["calibration_mismatch"],
+            )
+        )
+        quality = link.data_quality
+        assert "edge_side" in quality
+        assert quality["edge_side"]["clock_stalled_ms"] == 1500.0
+        assert quality["edge_side"]["recv"]["lidar"]["drop"] == 3
+        assert "clock_stalled" in quality["quality_flags"]
+        assert "calibration_mismatch" in quality["quality_flags"]
+        assert set(quality["quality_flags"]) <= INVALID_REASONS
+
+    def test_pause_resume_does_not_mark_invalid(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """V3.12.1（M1）：暂停 5s 后恢复不产生 clock_stalled / control_starved。"""
+        clock = _Clock()
+        link, _prod = _make_link(clock, monkeypatch, ego=_Ego(), watchdog_ms=500)
+        link.step(0.02, sim_time=0.02, step_id=1)
+        link._handle_control(  # noqa: SLF001
+            _control_frame(1, sim_ts=0.02, step_id=1, linear_x=1.0)
+        )
+        res = link.step(0.02, sim_time=0.04, step_id=2)
+        assert res is not None and res.stale is False
+        # 暂停（无 tick）5s 后恢复
+        clock.advance(5.0)
+        res = link.step(0.02, sim_time=0.06, step_id=3)
+        assert res is not None and res.stale is True  # 宽限期零速保持
+        link._handle_control(  # noqa: SLF001
+            _control_frame(2, sim_ts=0.06, step_id=3, linear_x=1.2)
+        )
+        res = link.step(0.02, sim_time=0.08, step_id=4)
+        assert res is not None and res.stale is False
+        assert res.linear_x == pytest.approx(1.2)
+        quality = link.data_quality
+        assert quality["clock_stalled_ms"] < 500.0
+        assert "clock_stalled" not in quality["quality_flags"]
+        assert "control_starved" not in quality["quality_flags"]
+
+    def test_watchdog_gap_marks_control_starved(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """非暂停的正常运行中看门狗触发仍留痕 control_starved。"""
+        clock = _Clock()
+        link, _prod = _make_link(clock, monkeypatch, ego=_Ego(), watchdog_ms=500)
+        link._handle_control(_control_frame(1, sim_ts=0.0, step_id=1))  # noqa: SLF001
+        link.step(0.02, sim_time=0.02, step_id=1)
+        clock.advance(0.6)  # < 1.0s 暂停阈值，属正常断流
+        res = link.step(0.02, sim_time=0.04, step_id=2)
+        assert res is not None and res.stale is True
+        assert "control_starved" in link.data_quality["quality_flags"]
+
+    def test_fallback_step_id_uses_actual_step_delta(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """V3.12.1（M3）：无显式 step_id 时按 step() 实际步长回退换算。"""
+        clock = _Clock()
+        link, prod = _make_link(clock, monkeypatch, ego=_Ego())
+        link.step(0.05, sim_time=0.05, step_id=1)
+        assert link.publish_sensor("lidar", 0.10, 10, b"abc") is True
+        envelope = json.loads(prod.sent[-1][1].decode("utf-8"))
+        assert envelope["meta"]["step_id"] == 2  # round(0.10 / 0.05)
+
 
 # ─── S-B2 INVALID 判据推导 ───────────────────────────────────────────────────
 
@@ -460,6 +620,7 @@ class TestDeriveInvalidReasons:
         assert reasons == ["stream_stalled"]
 
     def test_key_stream_drop_rate_exceeds_threshold(self) -> None:
+        """V3.12.1（H4）：关键流「至少一路」有效 → 其余关键流超阈不判 INVALID。"""
         streams = _good_streams()
         streams["lidar"] = {
             "frames": 998,
@@ -470,7 +631,75 @@ class TestDeriveInvalidReasons:
         reasons = derive_invalid_reasons(
             _good_quality(streams=streams), [{"sim_time": 0.0}]
         )
+        assert reasons == []
+
+    def test_all_key_streams_invalid_is_stream_stalled(self) -> None:
+        """V3.12.1（H4）：全部关键流无效/缺失 → stream_stalled。"""
+        streams = {
+            "lidar": {"frames": 998, "drops": 2, "drop_rate": 0.002, "seq_gaps": 0},
+            "imu": {"frames": 0, "drops": 5, "drop_rate": 1.0, "seq_gaps": 0},
+            "rgb": {"frames": 0, "drops": 0, "drop_rate": 0.0, "seq_gaps": 0},
+        }
+        reasons = derive_invalid_reasons(
+            _good_quality(streams=streams), [{"sim_time": 0.0}]
+        )
         assert reasons == ["stream_stalled"]
+
+    def test_edge_side_quality_judged(self) -> None:
+        """V3.12.1（H2）：车端回传质量快照并入 INVALID 判据。"""
+        states = [{"sim_time": 0.0}]
+        edge_clock = derive_invalid_reasons(
+            _good_quality(
+                edge_side={
+                    "recv": {"lidar": {"recv": 100, "drop": 0, "seq_gaps": 0}},
+                    "last_sim_ts": 0.0,
+                    "clock_stalled_ms": 1500.0,
+                    "quality_flags": [],
+                }
+            ),
+            states,
+        )
+        assert "clock_stalled" in edge_clock
+
+        edge_gap = derive_invalid_reasons(
+            _good_quality(
+                edge_side={
+                    "recv": {"lidar": {"recv": 100, "drop": 0, "seq_gaps": 5}},
+                    "last_sim_ts": 0.0,
+                    "clock_stalled_ms": 0.0,
+                    "quality_flags": [],
+                }
+            ),
+            states,
+        )
+        assert edge_gap == ["seq_gap"]
+
+        edge_flags = derive_invalid_reasons(
+            _good_quality(
+                edge_side={
+                    "recv": {},
+                    "last_sim_ts": 0.0,
+                    "clock_stalled_ms": 0.0,
+                    "quality_flags": ["calibration_mismatch"],
+                }
+            ),
+            states,
+        )
+        assert edge_flags == ["calibration_mismatch"]
+
+        # 车端 drop 口径含限频节流，不套 0.1% 关键流丢帧阈值
+        edge_drop = derive_invalid_reasons(
+            _good_quality(
+                edge_side={
+                    "recv": {"lidar": {"recv": 100, "drop": 50, "seq_gaps": 0}},
+                    "last_sim_ts": 0.0,
+                    "clock_stalled_ms": 0.0,
+                    "quality_flags": [],
+                }
+            ),
+            states,
+        )
+        assert edge_drop == []
 
     def test_non_key_stream_missing_is_not_invalid(self) -> None:
         streams = _good_streams()
@@ -578,8 +807,10 @@ class TestEvaluateSceneVerdict:
         assert result.verdict == VERDICT_INVALID
         assert result.invalid_reasons == ["control_starved"]
         assert result.passed is False
-        assert result.grade == EvalGrade.D
+        # V3.12.1（H5）：INVALID 按规范 §7.2 置 grade=null
+        assert result.grade is None
         payload = result.to_dict()
+        assert payload["grade"] is None
         assert payload["verdict"] == VERDICT_INVALID
         assert payload["invalid_reasons"] == ["control_starved"]
         assert payload["data_quality"]["control_frames"] == 0
@@ -758,6 +989,20 @@ class TestSimDataMapperV3120:
         assert payload["invalid_reasons"] == ["data_barrier_timeout"]
         assert payload["data_quality"]["barrier_timeout"] is True
         assert msg["quality"]["barrier_timeout"] is True
+
+    def test_sim_metrics_invalid_omits_grade(self) -> None:
+        """V3.12.1（H5）：INVALID（grade=None）不写入 payload.grade。"""
+        msg = self._metrics(
+            grade=None,
+            passed=False,
+            verdict=VERDICT_INVALID,
+            invalid_reasons=["control_starved"],
+            data_quality=_good_quality(control_frames=0),
+        )
+        payload = msg["payload"]
+        assert "grade" not in payload
+        assert payload["verdict"] == "INVALID"
+        assert payload["invalid_reasons"] == ["control_starved"]
 
 
 # ─── executor：data_quality 透传与三态落库 ──────────────────────────────────

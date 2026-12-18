@@ -598,6 +598,24 @@ class TestEdgeLinkSink:
         assert meta["encoding"] == "json"
         assert meta["frame_id"] == "imu_link"
 
+    def test_feed_propagates_explicit_step_id(self) -> None:
+        """V3.12.1（M3）：采集 tick 的权威 step_id 透传到上行 meta.step_id。"""
+        sink = _Sink()
+        scenario = _make_scenario(edge_link_sink=sink)
+        scenario._dispatch_sensor_data(  # noqa: SLF001
+            STREAM_LIDAR, _lidar_data(points=2), step_id=7
+        )
+        _, _, _, _, meta = sink.only()
+        assert meta["step_id"] == 7
+
+    def test_feed_without_step_id_omits_meta_key(self) -> None:
+        """旧调用（无显式 step_id）不写 meta.step_id，由 EdgeLink 回退换算。"""
+        sink = _Sink()
+        scenario = _make_scenario(edge_link_sink=sink)
+        scenario._dispatch_sensor_data(STREAM_LIDAR, _lidar_data(points=2))  # noqa: SLF001
+        _, _, _, _, meta = sink.only()
+        assert "step_id" not in meta
+
     def test_overview_is_not_fed(self) -> None:
         """环视流仅可视化，不得占用上行带宽。"""
         sink = _Sink()

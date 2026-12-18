@@ -1075,6 +1075,13 @@ class SimulationExecutor:
             except Exception:  # noqa: BLE001  诊断读取失败不阻断评估
                 edge_control_frames = 0
             try:
+                # V3.12.1（H3）：评估前先冻结数据质量快照，收尾耗时不影响停滞判定
+                freeze = getattr(context.edge_link, "freeze_quality", None)
+                if callable(freeze):
+                    try:
+                        freeze()
+                    except Exception:  # noqa: BLE001  冻结失败退回实时读取
+                        pass
                 raw_quality = getattr(context.edge_link, "data_quality", None)
                 if isinstance(raw_quality, dict):
                     data_quality = raw_quality
@@ -1206,7 +1213,7 @@ class SimulationExecutor:
                 scene_id=record.scene_id,
                 seq=producer.next_seq(),
                 ts=time.time(),
-                grade=evaluation.grade.value,
+                grade=(evaluation.grade.value if evaluation.grade is not None else None),
                 passed=evaluation.passed,
                 safety=evaluation.safety.to_dict(),
                 efficiency=evaluation.efficiency.to_dict(),
@@ -1286,7 +1293,7 @@ class SimulationExecutor:
                     "current_time_s": round(float(record.current_time_s or 0.0), 3),
                     "total_time_s": round(float(record.total_time_s or 0.0), 3),
                     "progress_percent": round(float(record.progress_percent or 0.0), 3),
-                    "grade": evaluation.get("grade", ""),
+                    "grade": evaluation.get("grade") or "",
                     # V3.11.0 三组拆分指标（无数据时不写入，旧版平台兼容）
                     **{
                         key: evaluation[key]
