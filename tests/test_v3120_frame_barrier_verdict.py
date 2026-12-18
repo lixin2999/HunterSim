@@ -21,7 +21,6 @@
 from __future__ import annotations
 
 import json
-import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -225,6 +224,11 @@ class TestFrameBarrierSettings:
     def test_can_enable(self) -> None:
         assert EdgeLinkSettings(frame_barrier=True).frame_barrier is True
 
+    def test_default_slack_steps(self) -> None:
+        """V3.12.2：帧屏障默认容忍 10 步（50Hz 下 200ms，覆盖 RTT/抖动）。"""
+        assert EdgeLinkSettings().frame_barrier_slack_steps == 10
+        assert EdgeLinkSettings(frame_barrier_slack_steps=0).frame_barrier_slack_steps == 0
+
 
 # ─── S-B1 帧屏障 ─────────────────────────────────────────────────────────────
 
@@ -252,7 +256,12 @@ class TestFrameBarrierRuntime:
     ) -> None:
         clock = _Clock()
         link, _prod = _make_link(
-            clock, monkeypatch, ego=_Ego(), frame_barrier=True, sim_lag_timeout_ms=100
+            clock,
+            monkeypatch,
+            ego=_Ego(),
+            frame_barrier=True,
+            frame_barrier_slack_steps=0,
+            sim_lag_timeout_ms=100,
         )
         # 首次 step：建立会话，ego_state（20Hz）上行 step_id=1
         assert link.step(0.02, sim_time=0.02, step_id=1) is not None
@@ -295,7 +304,12 @@ class TestFrameBarrierRuntime:
     ) -> None:
         clock = _Clock()
         link, _prod = _make_link(
-            clock, monkeypatch, ego=_Ego(), frame_barrier=True, sim_lag_timeout_ms=500
+            clock,
+            monkeypatch,
+            ego=_Ego(),
+            frame_barrier=True,
+            frame_barrier_slack_steps=0,
+            sim_lag_timeout_ms=500,
         )
         link.step(0.02, sim_time=0.02, step_id=1)
         assert link.publish_sensor("lidar", 0.10, 10, b"abc") is True  # step 5
@@ -314,7 +328,12 @@ class TestFrameBarrierRuntime:
     ) -> None:
         clock = _Clock()
         link, _prod = _make_link(
-            clock, monkeypatch, ego=_Ego(), frame_barrier=True, sim_lag_timeout_ms=100
+            clock,
+            monkeypatch,
+            ego=_Ego(),
+            frame_barrier=True,
+            frame_barrier_slack_steps=0,
+            sim_lag_timeout_ms=100,
         )
         link.step(0.02, sim_time=0.02, step_id=1)
         link._handle_control(  # noqa: SLF001
@@ -372,13 +391,18 @@ class TestFrameBarrierRuntime:
         assert res.linear_x == pytest.approx(3.0)
         assert link.stats["barrier_miss"] == 0
 
-    def test_barrier_gate_waits_for_control_frame(
+    def test_barrier_non_blocking_when_control_lags(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """V3.12.1（H6）：step() 内每 tick 有界门控等待，控制帧追上后立即应用。"""
+        """V3.12.2：屏障未满足时不阻塞 tick（旧版 H6 在 step 内等满超时）。"""
         clock = _Clock()
         link, _prod = _make_link(
-            clock, monkeypatch, ego=_Ego(), frame_barrier=True, sim_lag_timeout_ms=500
+            clock,
+            monkeypatch,
+            ego=_Ego(),
+            frame_barrier=True,
+            frame_barrier_slack_steps=0,
+            sim_lag_timeout_ms=500,
         )
         link.step(0.02, sim_time=0.02, step_id=1)
         link._handle_control(  # noqa: SLF001
@@ -389,24 +413,42 @@ class TestFrameBarrierRuntime:
         link._handle_control(  # noqa: SLF001
             _control_frame(2, sim_ts=0.06, step_id=2, linear_x=2.0)
         )
-
-        def _deliver() -> None:
-            time.sleep(0.05)
-            link._handle_control(  # noqa: SLF001
-                _control_frame(3, sim_ts=0.08, step_id=4, linear_x=2.5)
-            )
-
-        timer = threading.Timer(0.0, _deliver)
-        timer.start()
         started = time.monotonic()
         res = link.step(0.02, sim_time=0.08, step_id=4)
         elapsed = time.monotonic() - started
-        timer.join()
-        assert res is not None and res.stale is False
-        assert res.linear_x == pytest.approx(2.5)
-        # 等待被新控制帧唤醒，而不是等满 sim_lag_timeout_ms
-        assert elapsed < 0.4
+        assert res is not None and res.barrier_miss is True
+        assert res.stale is False
+        assert res.linear_x == pytest.approx(1.5)
+        assert elapsed < 0.1  # 立即返回，不等满 sim_lag_timeout_ms
         assert link.stats["barrier_timeout"] is False
+
+    def test_barrier_slack_tolerates_rtt_lag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """V3.12.2：默认容忍窗口内（≤10 步）的 RTT 级落后视为满足并应用最新控制。"""
+        clock = _Clock()
+        link, _prod = _make_link(
+            clock, monkeypatch, ego=_Ego(), frame_barrier=True, sim_lag_timeout_ms=500
+        )
+        link.step(0.02, sim_time=0.02, step_id=1)
+        # published=5（step 5），控制 step_id=3：落后 2 步 ≤ 10 → 满足
+        assert link.publish_sensor("lidar", 0.10, 10, b"abc") is True
+        link._handle_control(  # noqa: SLF001
+            _control_frame(1, sim_ts=0.10, step_id=3, linear_x=2.5)
+        )
+        res = link.step(0.02, sim_time=0.12, step_id=6)
+        assert res is not None
+        assert res.barrier_miss is False
+        assert res.stale is False
+        assert res.linear_x == pytest.approx(2.5)
+        assert link.stats["barrier_miss"] == 0
+        # published=20，控制 step_id=3：落后 17 步 > 10 → 判 miss，保持上一已应用控制
+        assert link.publish_sensor("rgb", 0.40, 10, b"abc") is True  # step 20
+        res = link.step(0.02, sim_time=0.42, step_id=21)
+        assert res is not None and res.barrier_miss is True
+        assert res.stale is False
+        assert res.linear_x == pytest.approx(2.5)
+        assert link.stats["barrier_miss"] == 1
 
 
 # ─── S-B2 data_quality 摘要 ──────────────────────────────────────────────────

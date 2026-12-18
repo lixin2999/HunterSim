@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, Optional
 
 from hunter_sim.common.models import SceneStatus  # noqa: F401  # 保留：对外 re-export，下游按模块路径引用
 from hunter_sim.common.utils import get_logger
@@ -112,8 +112,17 @@ class CustomScenarioBase(ABC):
         """
         return []
 
-    def _update_elapsed(self) -> None:
-        """内部方法：更新已运行时间。"""
+    def _update_elapsed(self, sim_time: Optional[float] = None) -> None:
+        """内部方法：更新已运行时间（V3.12.2 优先采用仿真时钟）。
+
+        主循环以 ``sim_time = tick_count × 固定步长`` 为唯一时钟源；墙钟会因 tick
+        阻塞/暂停而偏离仿真时间（现场 50Hz tick 被拖到 ~10Hz 时墙钟 elapsed 是
+        sim 的 ~4.8 倍，duration/超时/卡滞判定全部失真）。传入 ``sim_time`` 时
+        直接采用；缺省（旧调用/单测）保持 perf_counter 回退。
+        """
+        if sim_time is not None:
+            self._elapsed = max(0.0, float(sim_time))
+            return
         if self._start_time == 0.0:
             self._start_time = time.perf_counter()
         self._elapsed = time.perf_counter() - self._start_time

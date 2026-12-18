@@ -228,11 +228,20 @@ class InstanceRecord:
         """结果查询视图（平台 ``get_result`` 直接读取这些字段）。"""
         result = dict(self.result or {})
         view = self.to_view()
+        evaluation = result.get("evaluation", {})
+        verdict = result.get("verdict") or (
+            evaluation.get("verdict") if isinstance(evaluation, dict) else None
+        )
+        invalid_reasons = result.get("invalid_reasons")
+        if invalid_reasons is None and isinstance(evaluation, dict):
+            invalid_reasons = evaluation.get("invalid_reasons")
         view.update(
             {
                 "success": bool(result.get("success", self.status == PLATFORM_SUCCEEDED)),
                 "success_criteria_result": result.get("success_criteria_result", {}),
-                "evaluation": result.get("evaluation", {}),
+                "evaluation": evaluation,
+                "verdict": verdict,
+                "invalid_reasons": [str(r) for r in (invalid_reasons or [])],
                 "artifacts": result.get("artifacts", []),
                 "failure_reason": self.message if self.status == PLATFORM_FAILED else None,
             }
@@ -244,16 +253,27 @@ class InstanceRecord:
 
         终态前无 result 返回 None；终态后给出 passed/grade/判据明细，
         不携带 artifacts 等大字段（详情走 ``/result`` 端点）。
+        V3.12.2：补 verdict（PASSED/FAILED/INVALID）与 invalid_reasons——
+        否则数据无效（INVALID）的实例在面板上只显示「未通过」，与真的
+        评估未通过无法区分。
         """
         result = self.result or {}
         evaluation = result.get("evaluation")
         if not isinstance(evaluation, dict) or not evaluation:
             return None
-        return {
+        verdict = result.get("verdict") or evaluation.get("verdict")
+        invalid_reasons = result.get("invalid_reasons")
+        if invalid_reasons is None:
+            invalid_reasons = evaluation.get("invalid_reasons")
+        view: dict[str, Any] = {
             "passed": bool(result.get("success", evaluation.get("passed", False))),
             "grade": evaluation.get("grade"),
             "success_criteria": dict(evaluation.get("success_criteria") or {}),
+            "invalid_reasons": [str(r) for r in (invalid_reasons or [])],
         }
+        if verdict is not None:
+            view["verdict"] = str(verdict)
+        return view
 
 
 def _iso(value: Optional[float]) -> Optional[str]:

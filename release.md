@@ -5810,3 +5810,66 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `deployment_and_operations.md`：版本头 → V3.12.1；新增 `### V3.12.0 → V3.12.1` 升级章节；真 SIL 排障速查表补 `edge_side`/grade null 行。
 - `docs/单机部署指南.md`：版本头 → V3.12.1；真 SIL 配置项补 V3.12.1 行为说明与验收条目。
 - `.env.example`：本次无新增环境变量（H1–M3 为内部语义修复，H6/M1 常量为代码内置），无须改动。
+
+---
+
+## V3.12.2 — 现场真 SIL 日志全量修复：帧屏障非阻塞 + 容忍窗口、场景 elapsed 改仿真时钟、/viz 透传 verdict/invalid_reasons
+
+**发布日期**：2026-12-18
+**版本定位**：问题修复（patch）。依据现场真 SIL 日志（仿真端 `huntersim up` 日志 + 车端 `hunter_sil_up.sh` 日志 + `/viz` 截图）逐项修复帧屏障阻塞、场景时钟混用与面板结论展示，并配套 HunterEdge V0.5.2（车端时钟单调 + 流帧龄阈值自适应）/ HunterCore V1.30.2（无契约变更）。**默认行为不变**：`EDGE_LINK_FRAME_BARRIER=false` 时与 V3.12.1 一致；契约仍为 1.1.0；新增一个可选环境变量 `EDGE_LINK_FRAME_BARRIER_SLACK_STEPS`（默认 10）。
+
+### 根因 / 背景（现场真 SIL 日志诊断）
+
+| 编号 | 问题 | 后果 |
+|------|------|------|
+| P0 | 帧屏障（V3.12.1 H6）每 tick 在 50Hz 循环中 `Condition.wait` 阻塞等待车端 echo | 上下行 RTT 远大于 20 ms tick，tick 被拖到 ~10 Hz；连锁 sim 时钟迟滞、看门狗刹停、`ego_speed_stuck` 刷屏与 `data_barrier_timeout` |
+| P1 | 场景 `elapsed` 混用墙钟 `perf_counter` | tick 变慢后墙钟 elapsed 跑到仿真时钟 ~4.8 倍：duration 提前结束、4 s 卡滞阈值被放大 |
+| P1 | `/viz` 评估结论卡不展示 `verdict`/`invalid_reasons` | `INVALID` 与 `FAILED` 在面板上不可区分 |
+| 车端配套 | `SessionState` 的 `sim_ts`/`step_id` 非单调；`_stream_age_limit_ms` 按标称 fps 算阈值 | 乱序/重发 boot 使控制帧透传时钟回退；depth 1 Hz 上行被误报超阈（见 HunterEdge V0.5.2） |
+
+### 变更
+
+**A. `cloud/edge_link.py` + `common/models.py`（P0）**
+1. `EdgeLinkSettings` 新增 `frame_barrier_slack_steps`（默认 10，环境变量 `EDGE_LINK_FRAME_BARRIER_SLACK_STEPS`，范围 0–200；`0` = 严格模式）。
+2. `_barrier_violated_locked` 改为 `self._last_control_step_id < max(0, self._published_step_id - slack)`；落后不超 slack 视为满足，超窗才计 `barrier_miss`。
+3. 删除 `_control_cond` 与 `_wait_barrier_and_apply` 阻塞等待，`step()` 改为持锁非阻塞 `_apply_barrier_control_locked`：满足即应用最新控制；未满足时保持上一已应用控制（无则零速 stale）并累计 `barrier_miss`；连续 miss 超 `sim_lag_timeout_ms` 调 `_trip_barrier_timeout_locked()` 刹停并 sticky `barrier_timeout`。
+
+**B. 场景 elapsed 改仿真时钟（P1）**
+1. `scene_runner/custom_scenario.py`：`_update_elapsed(sim_time: Optional[float] = None)` —— 传入 `sim_time` 时 `elapsed` 直接等于它；无参回退保留 `perf_counter` 墙钟（兼容旧调用/单测）。
+2. `scene_runner/scene_runner_service.py`：主循环调 `self._scenario._update_elapsed(sim_time)`（`sim_time = tick_count × 0.02`）；`check_finish`/`is_timeout`/`ego_speed_stuck` 4s 卡滞/事件检测与仿真时钟同源。
+
+**C. `/viz` 评估结论透传（P1）**
+1. `platform_adapter/models.py`：`_evaluation_view()`/`to_result_view()` 透传 `verdict` 与 `invalid_reasons`。
+2. `visualization/assets/app.js`：评估结论卡展示 `verdict` 与「无效原因」；`verdict === "INVALID"` 显式标注「数据无效 INVALID（不计等级/通过率）」，不再与 `FAILED` 混显。
+
+**D. 测试**
+- `tests/test_v3120_frame_barrier_verdict.py`：新增 `test_default_slack_steps`、`test_barrier_non_blocking_when_control_lags`、`test_barrier_slack_tolerates_rtt_lag`；旧 barrier 用例显式 `frame_barrier_slack_steps=0` 并将 H6 门控测试改写为非阻塞判定。
+- `tests/test_builtin_scenario.py`：新增 `test_elapsed_follows_sim_time_when_provided`。
+- `tests/test_v3818_panel_fixes.py`、`tests/test_viz_api.py`：新增 `verdict`/`invalid_reasons` 透传与 `/viz` 展示断言。
+
+### 验证
+
+- 全量 `pytest tests -q`：**2067 passed**（V3.12.1 基线 2062 → 净增 5，新增/改写 6 项）；`flake8 src tests` 0 告警；`mypy src/hunter_sim`（strict）0 错误。
+- 回归修复：`tests/test_settings_env.py` 的 `.env.example` 极简长度守卫（<100 行）在本版新增注释行后触发失败，已将 V3.12.2 说明并入 V3.12.0 注释行，守卫重跑通过。
+- 契约对齐：HunterCore `scripts/verify_data_layer.py` **37 项**全过（本版无契约变更）。
+
+### 分发
+
+镜像 tag `hunter-sim:3.12.2`；`pyproject.toml` 版本 `3.12.2`。
+
+### 向后兼容与行为变化
+
+- **默认行为不变**：`EDGE_LINK_FRAME_BARRIER=false` 时帧屏障不生效，与 V3.12.1 一致；`EDGE_LINK_ENABLED=false` 时完全不受影响。
+- **帧屏障行为变化**：开启后不再阻塞 tick；`frame_barrier_slack_steps` 默认 10 步（200 ms）容忍上下行 RTT 抖动，需严格对齐时显式置 `0`；连续 miss 超 `EDGE_LINK_SIM_LAG_TIMEOUT_MS` 仍刹停并 sticky `barrier_timeout`。
+- **场景时长/卡滞口径**：`elapsed` 改为仿真时钟，tick 被拖慢时不再提前结束或放大 4 s 卡滞阈值；无参 `_update_elapsed()` 保留旧行为。
+- **面板展示**：`verdict`/`invalid_reasons` 为追加展示，接口字段与契约 1.1.0 不变；旧结果缺这两键时不显示该行。
+- **配套版本**：车端 HunterEdge V0.5.2（`sim_ts`/`step_id` 单调、流帧龄阈值按实测频率自适应）；HunterCore V1.30.2（无契约变更，配套说明 + 门禁 37 项）。
+
+### 文档同步明细
+
+- `pyproject.toml`：`version` 3.12.1 → **3.12.2**。
+- `README.md`：当前版本 → 3.12.2 并追加 V3.12.2 摘要；契约说明补 V3.12.2 变更；`EDGE_LINK_` 配置行补 `frame_barrier_slack_steps`；门禁基线 → 2067 passed。
+- `user_manual.md`：版本头 → V3.12.2；§5.9 配置表补 `EDGE_LINK_FRAME_BARRIER_SLACK_STEPS` 与 V3.12.2 说明；§5.17 补 V3.12.2 口径表；FAQ 增 V3.12.2 问答。
+- `deployment_and_operations.md`：版本头 → V3.12.2；真 SIL 排障速查表补帧屏障阻塞/结论展示行；新增 `### V3.12.1 → V3.12.2` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.2；`huntersim version` 预期 3.12.2；真 SIL 配置项补 V3.12.2 说明与验收条目；故障速查表补 V3.12.2 行。
+- `.env.example`：V3.12.2 说明并入 V3.12.0 注释行（`EDGE_LINK_FRAME_BARRIER_SLACK_STEPS=10`），保持极简模板 <100 行。

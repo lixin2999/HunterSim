@@ -817,7 +817,8 @@ class SceneRunnerService:
                 # V3.11.0：sim_time = tick_count × 固定步长，全链路唯一时钟源
                 sim_time = tick_count * delta_seconds
                 if self._scenario is not None:
-                    self._scenario._update_elapsed()
+                    # V3.12.2：elapsed 按仿真时钟驱动（与 timestamp/sim_time 同源）
+                    self._scenario._update_elapsed(sim_time)
                     timestamp = sim_time
 
                     # 场景自判完成（内置场景：运行时长达到 duration_seconds）

@@ -755,6 +755,22 @@ class TestLifecycle:
         scenario._update_elapsed()
         assert scenario.check_finish(world, 31.0) is True
 
+    def test_elapsed_follows_sim_time_when_provided(self) -> None:
+        """V3.12.2：主循环传入 sim_time 时 elapsed 与仿真时钟同源。
+
+        回归现场：50Hz tick 被拖到 ~10Hz 时墙钟 elapsed 跑到 sim 的 ~4.8 倍，
+        duration 提前结束、卡滞阈值失真。传入 sim_time 后 elapsed 直接等于它。
+        """
+        scenario = _make_scenario()
+        world = MockWorld()
+        scenario.setup(world)
+        scenario._update_elapsed(10.0)
+        assert scenario.elapsed_seconds == pytest.approx(10.0)
+        assert scenario.check_finish(world, 10.0) is False
+        scenario._update_elapsed(30.0)
+        assert scenario.elapsed_seconds == pytest.approx(30.0)
+        assert scenario.check_finish(world, 30.0) is True
+
 
 class _FlakyEgoWorld(MockWorld):
     """首次 spawn 返回 None（位置被占用），用于验证候选出生点重试。"""

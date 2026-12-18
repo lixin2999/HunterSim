@@ -505,9 +505,20 @@ class EdgeLinkSettings(BaseSettings):
     frame_barrier: bool = Field(
         False,
         description=(
-            "帧屏障（V3.12.0，同步模式，默认关）：控制帧 step_id 必须 ≥ 已发布传感器帧 "
-            "step_id 才应用，否则本 tick 保持上一控制并累计 barrier_miss；连续 miss 超 "
-            "sim_lag_timeout_ms 即刹停并判 INVALID(data_barrier_timeout)"
+            "帧屏障（V3.12.0，同步模式，默认关）：控制帧 step_id 落后已发布传感器帧 "
+            "step_id 超过 frame_barrier_slack_steps 才判未满足（保持上一控制并累计 "
+            "barrier_miss）；连续 miss 超 sim_lag_timeout_ms 即刹停并判 "
+            "INVALID(data_barrier_timeout)。V3.12.2 起判定非阻塞（不再阻塞 50Hz tick）"
+        ),
+    )
+    frame_barrier_slack_steps: int = Field(
+        10,
+        ge=0,
+        le=200,
+        description=(
+            "帧屏障容忍窗口（步，V3.12.2）：控制帧 step_id 落后已发布传感器帧不超过该"
+            "步数视为满足（50Hz 下 10 步=200ms，覆盖感知/决策往返 RTT 与编码线程"
+            "抖动）；0 = 严格模式（任何落后都判 barrier_miss）"
         ),
     )
 

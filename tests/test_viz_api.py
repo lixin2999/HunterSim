@@ -187,6 +187,19 @@ class TestPageAndAssets:
         # 切换实例必须丢弃上一场的快照，否则会把旧链路状态当成本场
         assert "state.lastEdge = null;" in script
 
+    def test_instance_panel_shows_verdict_and_invalid_reasons(self, client: TestClient) -> None:
+        """V3.12.2：面板展示三态判定 verdict 与 invalid_reasons。
+
+        回归现场：数据无效（INVALID）实例在面板只显示「未通过」，
+        与真的评估未通过无法区分。
+        """
+        script = client.get("/viz/assets/app.js").text
+
+        assert "evaluation.verdict" in script
+        assert "evaluation.invalid_reasons" in script
+        assert "数据无效 INVALID" in script
+        assert '"无效原因"' in script
+
     def test_instance_panel_formats_time_and_heading(self, client: TestClient) -> None:
         """实例卡：更新时间转本地可读格式，航向按度显示（V3.10.4）。
 

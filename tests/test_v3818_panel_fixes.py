@@ -304,6 +304,30 @@ class TestEvaluationView:
         )
         assert record.to_view()["evaluation"] is None
 
+    def test_verdict_and_invalid_reasons_surface_to_panel(self) -> None:
+        """V3.12.2：INVALID 数据无效必须与「评估未通过」区分上屏。"""
+        record = InstanceRecord(
+            **_record_payload(
+                status="succeeded",
+                result={
+                    "success": False,
+                    "verdict": "INVALID",
+                    "invalid_reasons": ["data_barrier_timeout"],
+                    "evaluation": {
+                        "grade": None,
+                        "success_criteria": {},
+                    },
+                },
+            )
+        )
+        evaluation = record.to_view()["evaluation"]
+        assert evaluation is not None
+        assert evaluation["verdict"] == "INVALID"
+        assert evaluation["invalid_reasons"] == ["data_barrier_timeout"]
+        result_view = record.to_result_view()
+        assert result_view["verdict"] == "INVALID"
+        assert result_view["invalid_reasons"] == ["data_barrier_timeout"]
+
 
 # ─── A3 运行期录制态 ─────────────────────────────────────────────────────────
 

@@ -44,6 +44,14 @@ V3.12.1（SIL 闭环修复 H1/H3/H6/M1/M2/M3）：
 - 暂停/恢复（step 间隔远大于 tick 周期）重置时钟基线并开恢复宽限窗口（M1）；
 - 上行序号/计数仅发送成功后提交，失败计入 drops（M2）；
 - step_id 缺失时按 step() 的实际步长回退，而非硬编码 50Hz（M3）。
+
+V3.12.2（真 SIL 现场闭环修复）：
+- 帧屏障改**非阻塞 + 容忍窗口**：H6 的每 tick ``Condition.wait`` 在 50Hz tick 里
+  同步等待车端 echo（编码线程持续发布新帧 + 完整 RTT），实测把 tick 拖到 ~10Hz
+  （steps 仅 2282 / 219s 墙钟）并连锁触发 sim 时钟迟滞、看门狗刹停与屏障超时；
+  现改为持锁非阻塞判定，且 ``EDGE_LINK_FRAME_BARRIER_SLACK_STEPS``（默认 10 步
+  = 200ms）内的 RTT 级落后视为满足，超过容忍窗口才计 ``barrier_miss``；
+- 场景 elapsed 改按仿真时钟驱动（消除墙钟/仿真时钟混用导致的时长与卡滞误判）。
 """
 
 from __future__ import annotations
@@ -214,8 +222,6 @@ class EdgeLinkRuntime:
         self._consumer_thread: Optional[threading.Thread] = None
         self._running = threading.Event()
         self._lock = threading.RLock()
-        # V3.12.1（H6）：帧屏障每 tick 门控等待条件（_handle_control 收到新帧时唤醒）
-        self._control_cond = threading.Condition(self._lock)
 
         # 控制下行状态（latest-wins）
         self._latest_linear_x = 0.0
@@ -753,7 +759,9 @@ class EdgeLinkRuntime:
                 else:
                     self._interrupted = False
                     self._sim_lag_tripped = False
-                    if not self._edge_settings.frame_barrier:
+                    if self._edge_settings.frame_barrier:
+                        result = self._apply_barrier_control_locked(now)
+                    else:
                         result = self._apply_control_locked(now)
         if session_envelope is not None:
             self._send(session_envelope)
@@ -768,9 +776,6 @@ class EdgeLinkRuntime:
                 logger.debug(
                     "EdgeLink session %s resend: sim_id=%s", "boot", self._sim_id
                 )
-        if result is None:
-            # V3.12.1（H6）：帧屏障启用时的每 tick 门控（有界等待车端 echo）
-            result = self._wait_barrier_and_apply()
         self._publish_ego_state()
         return result
 
@@ -819,8 +824,9 @@ class EdgeLinkRuntime:
     def _apply_control_locked(self, now: float) -> EdgeControl:
         """应用最新控制帧（调用方持锁；帧屏障满足或未启用时使用，V3.12.1）。
 
-        帧屏障未满足的保持/超时处理已移入 :meth:`_wait_barrier_and_apply`
-        （每 tick 有界门控）；本方法只做「满足后应用」与 miss 计时重置。
+        帧屏障未满足的保持/超时处理在 :meth:`_apply_barrier_control_locked`
+        （V3.12.2：非阻塞，每 tick 判定一次）；本方法只做「满足后应用」与 miss
+        计时重置。
         """
         self._barrier_miss_since_wall = None
         self._barrier_miss_since_sim = None
@@ -837,61 +843,36 @@ class EdgeLinkRuntime:
             step_id=self._last_control_step_id,
         )
 
-    def _wait_barrier_and_apply(self) -> EdgeControl:
-        """帧屏障每 tick 门控（调用方不得持锁，V3.12.1 H6）。
+    def _apply_barrier_control_locked(self, now: float) -> EdgeControl:
+        """帧屏障判定 + 应用（调用方持锁，非阻塞，V3.12.2）。
 
-        锁外等待（``Condition.wait`` 释放锁，不饿死消费线程），等待上限
-        ``sim_lag_timeout_ms``：
+        V3.12.1（H6）的每 tick ``Condition.wait`` 阻塞门控在 50Hz tick 中等待车端
+        echo（编码线程持续发布新帧 + 完整 RTT），实测把 tick 拖到 ~10Hz（steps 仅
+        2282 / 219s 墙钟）并连锁触发 sim 时钟迟滞、看门狗刹停与屏障超时。本方法
+        每 tick 只在持锁下判定一次、立即返回：
 
-        * 控制帧到达且 ``step_id`` 追上已发布帧 → 应用最新控制；
-        * 超时 → 刹停并置 ``barrier_timeout``（评估判 INVALID(data_barrier_timeout)）；
-        * 未超时仍不满足 → 保持上一已应用控制（无则零速刹停）。
+        * 落后不超过 ``frame_barrier_slack_steps``（默认 10 步=200ms，覆盖 RTT
+          与编码线程抖动）→ 视为满足，应用最新控制；
+        * 超过容忍窗口 → 计一次 ``barrier_miss``，保持上一已应用控制（无则零速
+          刹停）；连续 miss 超 ``sim_lag_timeout_ms`` → 刹停并置
+          ``barrier_timeout``（评估判 INVALID(data_barrier_timeout)）。
         """
-        counted = False
+        if not self._barrier_violated_locked(now):
+            self._barrier_miss_since_wall = None
+            self._barrier_miss_since_sim = None
+            return self._apply_control_locked(now)
+        self._barrier_miss_count += 1
+        if self._barrier_miss_since_wall is None:
+            self._barrier_miss_since_wall = now
+            self._barrier_miss_since_sim = self._sim_time
         limit_ms = self._edge_settings.sim_lag_timeout_ms
-        limit_s = limit_ms / 1000.0
-        watchdog_s = self._edge_settings.watchdog_ms / 1000.0
-        with self._control_cond:
-            while True:
-                now = time.time()
-                if self._last_control_recv_ts is None:
-                    return EdgeControl(0.0, 0.0, stale=True)
-                age = now - self._last_control_recv_ts
-                sim_stale = self._sim_lag_exceeded_locked(now)
-                if age > watchdog_s or sim_stale:
-                    self._interrupted = True
-                    self._sim_lag_tripped = sim_stale and age <= watchdog_s
-                    self._watchdog_tripped_any = True
-                    self._control_age_s = age
-                    return EdgeControl(0.0, 0.0, stale=True)
-                if not self._barrier_violated_locked(now):
-                    self._interrupted = False
-                    self._sim_lag_tripped = False
-                    return self._apply_control_locked(now)
-                if not counted:
-                    counted = True
-                    self._barrier_miss_count += 1
-                    if self._barrier_miss_since_wall is None:
-                        self._barrier_miss_since_wall = now
-                        self._barrier_miss_since_sim = self._sim_time
-                if limit_ms <= 0:
-                    return self._hold_on_barrier_miss_locked()
-                elapsed_s = self._barrier_miss_elapsed_locked(now)
-                if elapsed_s > limit_s:
-                    self._trip_barrier_timeout_locked()
-                    return EdgeControl(0.0, 0.0, stale=True, barrier_miss=True)
-                remaining = limit_s - elapsed_s
-                notified = self._control_cond.wait(timeout=remaining)
-                if not notified:
-                    # 等待超时：以模块时钟复核（真实运行墙钟已推进；单测可冻结时钟）
-                    now = time.time()
-                    if self._barrier_miss_elapsed_locked(now) > limit_s:
-                        self._trip_barrier_timeout_locked()
-                        return EdgeControl(0.0, 0.0, stale=True, barrier_miss=True)
-                    if self._barrier_violated_locked(now):
-                        return self._hold_on_barrier_miss_locked()
-                    return self._apply_control_locked(now)
-                # 被新控制帧唤醒：回到循环重新判定
+        if limit_ms <= 0:
+            return self._hold_on_barrier_miss_locked()
+        elapsed_s = self._barrier_miss_elapsed_locked(now)
+        if elapsed_s > limit_ms / 1000.0:
+            self._trip_barrier_timeout_locked()
+            return EdgeControl(0.0, 0.0, stale=True, barrier_miss=True)
+        return self._hold_on_barrier_miss_locked()
 
     def _hold_on_barrier_miss_locked(self) -> EdgeControl:
         """屏障未满足但未超时：保持上一已应用控制，无则零速刹停（调用方持锁）。"""
@@ -935,13 +916,17 @@ class EdgeLinkRuntime:
             return False
         if self._last_control_step_id is None:
             return True
-        return self._last_control_step_id < self._published_step_id
+        # V3.12.2：容忍窗口——控制 step_id 落后不超 slack 步视为满足（RTT/抖动）
+        slack = max(0, int(self._edge_settings.frame_barrier_slack_steps or 0))
+        threshold = max(0, self._published_step_id - slack)
+        return self._last_control_step_id < threshold
 
     def _barrier_miss_elapsed_locked(self, now: float) -> float:
         """连续 miss 持续时长（秒，调用方持锁）：取仿真时钟差与墙钟差较大者。
 
-        V3.12.1（H6）：门控等待发生在同一 tick 内，仿真时钟不推进，墙钟差
-        也必须计入才能按时超时。
+        V3.12.2：非阻塞判定下 tick 可能因机器负载变慢（仿真时钟推进比墙钟慢），
+        两者取大才能在真实运行时间上按时超时；单测冻结时钟时仍可由 sim_time
+        推进触发。
         """
         elapsed = 0.0
         if self._barrier_miss_since_sim is not None and self._sim_time is not None:
@@ -1355,8 +1340,6 @@ class EdgeLinkRuntime:
                 self._edge_quality_flags = edge_flags
             elif edge_flags:
                 self._edge_quality_flags = edge_flags
-            # V3.12.1（H6）：唤醒帧屏障门控等待
-            self._control_cond.notify_all()
 
     # ── 内部 ────────────────────────────────────────────────────────────────
 

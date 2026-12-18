@@ -771,13 +771,35 @@
       ["平台状态", statusText, statusKind],
     ];
     // V3.8.18：评估结论与平台状态分行展示（succeeded ≠ 评估通过）。
+    // V3.12.2：同步展示三态判定 verdict 与 invalid_reasons（数据无效 INVALID
+    // 不是「评估未通过」，不计等级/通过率，需醒目区分）。
     var evaluation = payload.evaluation || null;
     if (evaluation) {
+      var verdict = evaluation.verdict || null;
+      var invalidReasons = Array.isArray(evaluation.invalid_reasons)
+        ? evaluation.invalid_reasons
+        : [];
       var evalText = evaluation.passed ? "通过" : "未通过";
-      if (evaluation.grade) {
-        evalText += "（等级 " + evaluation.grade + "）";
+      var evalKind = evaluation.passed ? "" : "err";
+      if (verdict === "INVALID") {
+        evalText = "数据无效 INVALID（不计等级/通过率）";
+        evalKind = "err";
+      } else {
+        if (verdict) {
+          evalText += " · " + verdict;
+        }
+        if (evaluation.grade) {
+          evalText += "（等级 " + evaluation.grade + "）";
+        }
       }
-      rows.push(["评估结论", evalText, evaluation.passed ? "" : "err"]);
+      rows.push(["评估结论", evalText, evalKind]);
+      if (invalidReasons.length) {
+        rows.push([
+          "无效原因",
+          invalidReasons.join("；"),
+          verdict === "INVALID" ? "err" : "warn"
+        ]);
+      }
       var criteria = evaluation.success_criteria || {};
       if (criteria.max_speed_deviation !== undefined) {
         var devText = num(criteria.max_speed_deviation, 2) + " m/s";
