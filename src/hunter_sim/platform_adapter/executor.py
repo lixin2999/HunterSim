@@ -768,6 +768,8 @@ class SimulationExecutor:
                     hooks["control_driver"] = edge_link.step
                     hooks["status_provider"] = edge_link.status_override
                     hooks["edge_link_sink"] = edge_link.publish_sensor
+                    # V3.12.3：各流上行限频表（采集回调早筛，超频帧不拷贝不入队）
+                    hooks["edge_link_fps"] = edge_link.frame_fps_map
                     # 平台契约用精简段（完整诊断走 viz 只读端点，不进 10Hz 上行报文）
                     hooks["edge_link_stats"] = edge_link.summary
 

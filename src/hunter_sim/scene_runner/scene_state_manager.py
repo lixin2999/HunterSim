@@ -75,6 +75,8 @@ class SceneStateManager:
         self._total_paused: float = 0.0
         self._error_message: str = ""
         self._duration: float = 60.0
+        # V3.12.3：仿真时钟 elapsed（tick 线程注入）；None 时退回墙钟口径
+        self._sim_elapsed: Optional[float] = None
         self._on_state_change = on_state_change
 
     @property
@@ -87,6 +89,17 @@ class SceneStateManager:
         """设置场景总时长（用于进度计算）。"""
         with self._lock:
             self._duration = max(0.1, duration_seconds)
+
+    def set_sim_elapsed(self, elapsed: float) -> None:
+        """注入仿真时钟 elapsed（V3.12.3，tick 线程每 tick 调用）。
+
+        仅 RUNNING 态生效：PAUSED/终态不更新（冻结在暂停/结束时刻的仿真时间），
+        避免 /viz 进度按墙钟跑满而仿真时钟实际滞后（旧口径 elapsed/progress 与
+        仿真时长不同源）。
+        """
+        with self._lock:
+            if self._status == SceneStatus.RUNNING:
+                self._sim_elapsed = max(0.0, float(elapsed))
 
     def transition_to(self, new_status: SceneStatus, error_msg: str = "") -> None:
         """执行状态转换。
@@ -113,6 +126,8 @@ class SceneStateManager:
             if new_status == SceneStatus.RUNNING and old_status != SceneStatus.PAUSED:
                 self._start_time = time.perf_counter()
                 self._total_paused = 0.0
+                # V3.12.3：新一次运行重置仿真 elapsed，等 tick 重新注入
+                self._sim_elapsed = None
             elif new_status == SceneStatus.PAUSED:
                 self._pause_time = time.perf_counter()
             elif new_status == SceneStatus.RUNNING and old_status == SceneStatus.PAUSED:
@@ -145,6 +160,8 @@ class SceneStateManager:
 
     def _get_elapsed_locked(self) -> float:
         """获取已运行时间（需在锁内调用）。"""
+        if self._sim_elapsed is not None:
+            return max(0.0, self._sim_elapsed)
         if self._start_time == 0.0:
             return 0.0
         if self._status == SceneStatus.PAUSED:

@@ -143,6 +143,7 @@ class SceneRunnerService:
         control_driver: Optional[Callable[[float], Any]] = None,
         edge_link_sink: Optional[Callable[..., Any]] = None,
         edge_link_stats: Optional[Callable[[], dict[str, Any]]] = None,
+        edge_link_fps: Optional[Callable[[], dict[str, float]]] = None,
         clock_hook: Optional[Callable[[float, int], None]] = None,
     ) -> None:
         self._world = world
@@ -165,6 +166,8 @@ class SceneRunnerService:
         self._control_driver = control_driver
         self._edge_link_sink = edge_link_sink
         self._edge_link_stats = edge_link_stats
+        # V3.12.3：各流上行限频表（采集端早筛，超频帧拷贝前丢弃）
+        self._edge_link_fps = edge_link_fps
         # Sensor Emulator 出口（FrameHub → MJPEG/截图；McapRecorder → sensor_file）
         self._frame_hub = frame_hub
         self._recorder = recorder
@@ -508,6 +511,7 @@ class SceneRunnerService:
                     traffic_manager_port=self._traffic_manager_port,
                     control_driver=self._control_driver,
                     edge_link_sink=self._edge_link_sink,
+                    edge_link_fps=self._edge_link_fps,
                     seed=seed,
                     case_key=case_key,
                 )
@@ -819,6 +823,9 @@ class SceneRunnerService:
                 if self._scenario is not None:
                     # V3.12.2：elapsed 按仿真时钟驱动（与 timestamp/sim_time 同源）
                     self._scenario._update_elapsed(sim_time)
+                    # V3.12.3：状态机 elapsed/progress 同步改仿真时钟（/viz 与仿真同源）
+                    if self._state_mgr is not None:
+                        self._state_mgr.set_sim_elapsed(sim_time)
                     timestamp = sim_time
 
                     # 场景自判完成（内置场景：运行时长达到 duration_seconds）

@@ -52,6 +52,13 @@ V3.12.2（真 SIL 现场闭环修复）：
   现改为持锁非阻塞判定，且 ``EDGE_LINK_FRAME_BARRIER_SLACK_STEPS``（默认 10 步
   = 200ms）内的 RTT 级落后视为满足，超过容忍窗口才计 ``barrier_miss``；
 - 场景 elapsed 改按仿真时钟驱动（消除墙钟/仿真时钟混用导致的时长与卡滞误判）。
+
+V3.12.3（真 SIL 上行吞吐/积压修复）：
+- 上行限频改按**采集时刻 sim_ts**（双轴隔离：sim 轴 ``_last_attempt_sim`` +
+  墙钟轴 ``_last_attempt_ts``），消除编码队列积压后「处理时刻墙钟限频」造成的
+  突发误丢与旧步晚发；``ego_state`` 同规则并把限频丢弃计入 ``_rate_drops``；
+- 新增只读 ``frame_fps_map()`` 供场景回调做采集端早筛（超频帧不拷贝不入队）；
+- 生产者 ``max_block_ms`` 1000→250：tick 线程上行阻塞上限收敛，避免拖垮 tick 频率。
 """
 
 from __future__ import annotations
@@ -242,7 +249,9 @@ class EdgeLinkRuntime:
         self._seq_by_stream: dict[str, int] = {}
         self._last_send_ts: dict[str, float] = {}
         # V3.12.1（M2）：限频节流用上次尝试时刻；成功才提交发送计数/序号
+        # V3.12.3：sim 轴（采集时刻）与墙钟轴独立存储，避免两轴混用永久限频
         self._last_attempt_ts: dict[str, float] = {}
+        self._last_attempt_sim: dict[str, float] = {}
         self._sent_counts: dict[str, int] = {}
         self._rate_drops: dict[str, int] = {}
         self._size_drops: dict[str, int] = {}
@@ -495,7 +504,9 @@ class EdgeLinkRuntime:
             "acks": 1,
             "linger_ms": _LINGER_MS,
             "retries": 3,
-            "max_block_ms": 1000,
+            # V3.12.3：1000→250，限制 tick/编码线程上行阻塞上限（元数据未就绪时
+            # 不再把仿真 tick 拖到 1Hz 级；超时仍走既有 send 失败计数路径）
+            "max_block_ms": 250,
             "request_timeout_ms": _REQUEST_TIMEOUT_MS,
             "delivery_timeout_ms": _DELIVERY_TIMEOUT_MS,
             # V3.9.2：显式对齐单条记录上限（默认 1 MiB + 协议头预留），否则
@@ -1025,10 +1036,10 @@ class EdgeLinkRuntime:
             # V3.12.1（M3）：真实链路由场景显式传入 meta.step_id，此处仅兜底回退。
             meta_dict["step_id"] = step_id
             # V3.12.1（M2）：限频节流用上次尝试时刻（失败帧不推进发送计数）
-            if _rate_limited(now, self._last_attempt_ts.get(stream, 0.0), fps):
+            # V3.12.3：优先按采集时刻 sim_ts cadence 限频（见 _rate_allowed_locked）
+            if not self._rate_allowed_locked(stream, float(sim_ts), now, fps):
                 self._rate_drops[stream] = self._rate_drops.get(stream, 0) + 1
                 return False
-            self._last_attempt_ts[stream] = now
             if len(payload) > self._edge_settings.max_payload_bytes:
                 self._size_drops[stream] = self._size_drops.get(stream, 0) + 1
                 logger.warning(
@@ -1069,6 +1080,51 @@ class EdgeLinkRuntime:
             default = type(self._edge_settings).model_fields[field].default
             return float(default)
 
+    def frame_fps_map(self) -> dict[str, float]:
+        """各流上行限频表（Hz，只读，V3.12.3）。
+
+        供场景采集回调做早筛：超频帧在 ``bytes(raw_data)`` 全量拷贝与入队前丢弃，
+        避免 2MB 级点云/图像洪峰把编码线程与上行队列打满。
+        """
+        return {name: self._fps_for(name) for name in _STREAM_FPS_FIELDS}
+
+    def _rate_allowed_locked(
+        self, stream: str, sim_ts: Optional[float], now: float, fps: float
+    ) -> bool:
+        """上行限频判定（调用方持锁，V3.12.3）。
+
+        - ``fps<=0``：不限频（未知流），不写任何状态；
+        - 有 ``sim_ts``：按采集时刻 cadence 判定（首帧放行；超频不推进 sim 轴，
+          下帧相对上次**接受**帧重新判定；sim 停滞/回退时退回墙钟轴兜底），
+          避免编码队列积压把采集时刻节奏变成「处理时刻突发」；
+        - 无 ``sim_ts``：墙钟轴 ``_rate_limited``。
+        """
+        if fps <= 0:
+            return True
+        if sim_ts is None:
+            if _rate_limited(now, self._last_attempt_ts.get(stream, 0.0), fps):
+                return False
+            self._last_attempt_ts[stream] = now
+            return True
+        last_sim = self._last_attempt_sim.get(stream)
+        if last_sim is None:
+            # 首帧放行（不能用 sim_ts vs 0.0 判，sim_ts=0.02 会被误判超限）
+            self._last_attempt_sim[stream] = sim_ts
+            self._last_attempt_ts[stream] = now
+            return True
+        if sim_ts > last_sim + 1e-9:
+            if sim_ts - last_sim < (1.0 / fps) - 1e-9:
+                return False
+            self._last_attempt_sim[stream] = sim_ts
+            self._last_attempt_ts[stream] = now
+            return True
+        # sim_ts 停滞/回退（None 已在上方处理）：走墙钟轴兜底
+        if _rate_limited(now, self._last_attempt_ts.get(stream, 0.0), fps):
+            return False
+        self._last_attempt_sim[stream] = sim_ts
+        self._last_attempt_ts[stream] = now
+        return True
+
     def _publish_ego_state(self) -> None:
         """按 ego_state_fps 馈送自车速度/横摆角速度/位姿（tick 线程）。
 
@@ -1082,9 +1138,13 @@ class EdgeLinkRuntime:
                 return
             self._seen_streams.add("ego_state")
             # V3.12.1（M2）：限频节流用上次尝试时刻
-            if _rate_limited(now, self._last_attempt_ts.get("ego_state", 0.0), fps):
+            # V3.12.3：按 tick 广播的仿真时钟 sim_ts cadence 限频（缺失走墙钟轴），
+            # 并把限频丢弃计入 _rate_drops（面板与车端诊断同口径）
+            if not self._rate_allowed_locked("ego_state", self._sim_time, now, fps):
+                self._rate_drops["ego_state"] = (
+                    self._rate_drops.get("ego_state", 0) + 1
+                )
                 return
-            self._last_attempt_ts["ego_state"] = now
             ego = self._bound_ego
         state = self._read_ego_state(ego)
         if state is None:

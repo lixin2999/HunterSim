@@ -270,6 +270,12 @@ class SensorBlueprintFactory:
             cls._safe_set_attribute(bp, "range", str(config.range_m))
             cls._safe_set_attribute(bp, "points_per_second", str(config.points_per_second))
             cls._safe_set_attribute(bp, "rotation_frequency", str(config.rotation_frequency_hz))
+            # V3.12.3：与旋转频率对齐 sensor_tick=1/rotation_frequency_hz（10Hz→0.1s），
+            # 否则 Lidar 每 tick 出一帧 2MB 级点云把编码线程与上行打满
+            if config.rotation_frequency_hz > 0:
+                cls._safe_set_attribute(
+                    bp, "sensor_tick", str(1.0 / config.rotation_frequency_hz)
+                )
             cls._safe_set_attribute(bp, "upper_fov", str(config.upper_fov_deg))
             cls._safe_set_attribute(bp, "lower_fov", str(config.lower_fov_deg))
             cls._safe_set_attribute(bp, "horizontal_fov", str(config.horizontal_fov_deg))

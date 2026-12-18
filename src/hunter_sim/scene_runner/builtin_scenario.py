@@ -308,6 +308,9 @@ _FRAME_IDS: dict[str, str] = {
 
 # 传感器帧编码队列容量：满载丢帧，绝不阻塞 CARLA tick
 _SENSOR_QUEUE_MAXSIZE = 32
+# V3.12.3：真 SIL 上行超龄帧容忍步数——帧的采集 step_id 落后当前 tick 超过该值
+# 则不上行（仍进 FrameHub/录制/ROS），避免编码积压后旧步晚发造成车端回显滞后
+_EDGE_FEED_MAX_AGE_STEPS = 5
 # 编码线程停止时等待排空/退出的超时（秒）
 _SENSOR_WORKER_JOIN_TIMEOUT_S = 1.0
 # 帧失败告警限频窗口（秒）：每流首次立即报，之后窗口内聚合成一条
@@ -413,6 +416,7 @@ class BuiltinScenario(CustomScenarioBase):
         edge_link_sink: Optional[Callable[..., Any]] = None,
         seed: Optional[int] = None,
         case_key: str = "",
+        edge_link_fps: Optional[Callable[[], dict[str, float]]] = None,
     ) -> None:
         super().__init__(config, state_manager, event_detector)
         self._transform_factory = transform_factory
@@ -490,6 +494,14 @@ class BuiltinScenario(CustomScenarioBase):
         # V3.11.0：ClockHook 包装后新签名收 (delta, sim_time, step_id)，旧单参自动回退
         self._control_driver = ClockHook(control_driver) if control_driver is not None else None
         self._edge_link_sink = edge_link_sink
+        # V3.12.3：采集端上行早筛——按 EdgeLink 各流限频在字节拷贝前丢弃超频帧
+        self._edge_link_fps = edge_link_fps
+        self._edge_link_fps_cache: Optional[dict[str, float]] = None
+        self._gate_last_ts: dict[str, float] = {}
+        # 环视编码忙标志（回调线程只读；编码线程 try/finally 维护，忙时整帧跳过拷贝）
+        self._overview_encoding: bool = False
+        # 事件动作说明日志去重（V3.12.3：同 event/action 只打首次，避免逐 tick 刷屏）
+        self._deferred_logged_events: set[str] = set()
         # 外部控制态：倒车挡锁存 / 看门狗刹停 / 帧计数 / 最近指令（面板诊断用）
         self._edge_reverse: bool = False
         self._edge_watchdog_stale: bool = False
@@ -729,6 +741,11 @@ class BuiltinScenario(CustomScenarioBase):
         self._last_trigger_metrics = None
         self._frame_drops = {}
         self._nominal_fps = {}
+        # V3.12.3：重下发场景重置采集早筛/环视忙标志/事件日志去重
+        self._gate_last_ts = {}
+        self._edge_link_fps_cache = None
+        self._overview_encoding = False
+        self._deferred_logged_events.clear()
         self._traveled_distance_m = 0.0
         self._parked_spawns.clear()
         self._actor_by_participant.clear()
@@ -1731,18 +1748,21 @@ class BuiltinScenario(CustomScenarioBase):
         semantics = str(getattr(self._config, "action_semantics", "") or "").strip().lower()
         for definition in fired:
             action_type = str(getattr(definition, "action_type", "") or "")
+            event_id = getattr(definition, "event_id", "?")
             if semantics == _ACTION_SEMANTICS_EXPECTATION and (
                 self._is_ego_brake_action(action_type)
                 or self._is_ego_speed_change_action(action_type)
             ):
                 # 期望基线留痕：替自车执行期望动作会使评估 oracle 恒真，
                 # 这里只声明语义不改变执行（接管行为维持 V3.8.2/V3.8.5 口径）。
-                logger.info(
-                    "scene_event_action expectation_baseline: event=%s action=%s "
-                    "semantics=expectation_only（评估基线非指令，接管行为不变）",
-                    getattr(definition, "event_id", "?"),
-                    action_type,
-                )
+                # V3.12.3：说明类日志同事件只打首次（触发条件抖动会逐 tick 复用）。
+                if self._log_action_once(f"{event_id}:{action_type}:expectation_baseline"):
+                    logger.info(
+                        "scene_event_action expectation_baseline: event=%s action=%s "
+                        "semantics=expectation_only（评估基线非指令，接管行为不变）",
+                        event_id,
+                        action_type,
+                    )
             if self._is_ego_speed_change_action(action_type):
                 self._apply_ego_speed_change(definition, action_type)
                 continue
@@ -1752,17 +1772,18 @@ class BuiltinScenario(CustomScenarioBase):
                 if self._control_driver is not None:
                     # V3.9.3：真 SIL 自车由车端全栈 /cmd_vel 控制，场景事件动作
                     # 不得再改脚本纵向目标（评估裁决的是被测系统自身行为）。
-                    logger.info(
-                        "scene_event_action deferred_to_edge_control: event=%s action=%s "
-                        "（真 SIL：自车由车端 /cmd_vel 控制，场景事件不接管纵向）",
-                        getattr(definition, "event_id", "?"),
-                        action_type,
-                    )
-                else:
+                    if self._log_action_once(f"{event_id}:{action_type}:edge"):
+                        logger.info(
+                            "scene_event_action deferred_to_edge_control: event=%s action=%s "
+                            "（真 SIL：自车由车端 /cmd_vel 控制，场景事件不接管纵向）",
+                            event_id,
+                            action_type,
+                        )
+                elif self._log_action_once(f"{event_id}:{action_type}:tm"):
                     logger.info(
                         "scene_event_action deferred_to_traffic_manager: event=%s action=%s "
                         "（未启用确定性控制，自车避让由 TM 负责）",
-                        getattr(definition, "event_id", "?"),
+                        event_id,
                         action_type,
                     )
                 continue
@@ -1783,6 +1804,13 @@ class BuiltinScenario(CustomScenarioBase):
                 action_type,
                 self._ego_event_brake_ms,
             )
+
+    def _log_action_once(self, key: str) -> bool:
+        """同一事件动作的说明类日志只打首次（V3.12.3，返回是否应打印）。"""
+        if key in self._deferred_logged_events:
+            return False
+        self._deferred_logged_events.add(key)
+        return True
 
     @staticmethod
     def _is_ego_brake_action(action_type: str) -> bool:
@@ -2399,6 +2427,8 @@ class BuiltinScenario(CustomScenarioBase):
             throttle, brake, steer = self._edge_twist_to_control(
                 linear_x, angular_z, current
             )
+            # V3.12.3：真 SIL 路径的物理卡滞仅留诊断（不改变被测系统的控制输出）
+            self._diagnose_edge_physical_stuck(throttle, steer, current)
         if stale:
             # 看门狗刹停必须立即生效，不经低通（安全语义优先于画面平滑）
             self._ego_ctrl_throttle = throttle
@@ -2416,6 +2446,56 @@ class BuiltinScenario(CustomScenarioBase):
             steer=self._ego_ctrl_steer,
             reverse=self._edge_reverse,
         )
+
+    def _diagnose_edge_physical_stuck(
+        self, throttle: float, steer: float, current: float
+    ) -> None:
+        """真 SIL 边控制路径的物理卡滞诊断（V3.12.3，仅观测，不改变控制输出）。
+
+        :meth:`_apply_ego_manual_speed` 的卡滞状态机只在脚本确定性控制路径生效；
+        真 SIL 自车由车端 ``/cmd_vel`` 驱动，出现「油门高、车速≈0」时不得替被测
+        系统停油（否则改变评估对象行为），只打 WARN 诊断（``ego_physical_stuck_edge``）
+        并在恢复移动后打 ``ego_physical_stuck_edge_recovered``。
+        """
+        speed = abs(current)
+        if self._ego_phys_stuck_warned:
+            if speed >= _EGO_PHYS_STUCK_CLEAR_MS:
+                logger.info(
+                    "ego_physical_stuck_edge_recovered: actual=%.2f m/s ≥ %.2f，"
+                    "卡滞解除（持续 %.0fs）",
+                    speed,
+                    _EGO_PHYS_STUCK_CLEAR_MS,
+                    self.elapsed_seconds - self._ego_phys_stuck_latched_at_s,
+                )
+                self._ego_phys_stuck_since_s = 0.0
+                self._ego_phys_stuck_warned = False
+                self._ego_phys_stuck_latched_at_s = 0.0
+            return
+        if throttle > 0.5 and speed < _EGO_PHYS_STUCK_LATCH_MS:
+            if self._ego_phys_stuck_since_s == 0.0:
+                self._ego_phys_stuck_since_s = self.elapsed_seconds
+            elif (
+                self.elapsed_seconds - self._ego_phys_stuck_since_s > _EGO_PHYS_STUCK_S
+            ):
+                self._ego_phys_stuck_warned = True
+                self._ego_phys_stuck_latched_at_s = self.elapsed_seconds
+                logger.warning(
+                    "ego_physical_stuck_edge: throttle=%.2f steer=%.2f 却 actual=%.2f m/s "
+                    "持续 >%.0fs（真 SIL 边控制路径不自动停油，仅诊断）nearest=%s"
+                    "——请查车端 /cmd_vel、满舵顶死/碰撞/路外或地图起点",
+                    throttle,
+                    steer,
+                    speed,
+                    _EGO_PHYS_STUCK_S,
+                    self._nearest_actor_summary(),
+                )
+        elif speed < _EGO_PHYS_STUCK_CLEAR_MS:
+            # 半动半停（latched→clear 滞回区间）：不打断计时也不复位
+            pass
+        else:
+            self._ego_phys_stuck_since_s = 0.0
+            self._ego_phys_stuck_warned = False
+            self._ego_phys_stuck_latched_at_s = 0.0
 
     def _edge_twist_to_control(
         self, linear_x: float, angular_z: float, current: float
@@ -2647,18 +2727,29 @@ class BuiltinScenario(CustomScenarioBase):
             f"[{w.mode},{'wait' if w.waiting else 'go'}]"
             for w in self._scripted_walkers
         )
+        # V3.12.3：补前向投影速度与已施加转向（区分「速度模非零但前向不动」与
+        # 「满舵顶死」）；autopilot 报 Actor 运行态而非场景配置（edge_link 下 TM
+        # 已解除，旧版打配置值 True 会误导为 TM 避让）。
+        forward, _ = self._ego_axes()
+        projected = self._projected_speed(self._ego, forward)
+        fwd = projected if projected is not None else actual
+        steer = round(float(self._ego_ctrl_steer), 2)
         logger.warning(
-            "ego_speed_stuck: desired=%.1f m/s actual=%.2f m/s (throttle=%.2f brake=%.2f) "
+            "ego_speed_stuck: desired=%.1f m/s actual=%.2f m/s fwd=%.2f m/s "
+            "(throttle=%.2f brake=%.2f steer=%.2f) "
             "已持续 %.0fs；scripted_walkers=%s tm_managed=%d autopilot=%s control_source=%s"
-            "—— brake 高且 walkers 非空多为 TM 为避让人/车而低速；throttle 高却不动多为物理卡滞/坡道/碰撞。",
+            "—— brake 高且 walkers 非空多为 TM 为避让人/车而低速；throttle 高而 fwd≈0 "
+            "多为物理卡滞/满舵顶死/坡道/碰撞（steer 近 ±1 优先查满舵）；autopilot 为运行态。",
             desired,
             actual,
+            fwd,
             throttle,
             brake,
+            steer,
             now - self._slow_since_s,
             walkers or "无",
             len(self._tm_managed),
-            getattr(ego_cfg, "autopilot", False),
+            self._has_autopilot(self._ego),
             control_source,
         )
 
@@ -3649,6 +3740,20 @@ class BuiltinScenario(CustomScenarioBase):
         """
         if not self._frame_accepting:
             return
+        if stream == STREAM_OVERVIEW:
+            # V3.12.3：编码线程仍在编上一帧或队列已有待编帧时整帧跳过（不做字节
+            # 拷贝）——环视只是可视化，积压时直接跳到最新画面而不是排队加延迟。
+            if self._overview_encoding or not self._overview_queue.empty():
+                SENSOR_FRAMES_DROPPED_TOTAL.labels(stream=stream).inc()
+                self._frame_drops[stream] = self._frame_drops.get(stream, 0) + 1
+                return
+        elif self._edge_link_sink is not None and self._edge_link_fps is not None:
+            # V3.12.3：真 SIL 上行早筛——超频帧在 bytes(raw_data) 全量拷贝前丢弃，
+            # 避免点云/图像洪峰拖垮 tick 与编码队列（无 sink 的纯录制/回传路径不筛）。
+            if not self._passes_edge_gate(stream, data):
+                SENSOR_FRAMES_DROPPED_TOTAL.labels(stream=stream).inc()
+                self._frame_drops[stream] = self._frame_drops.get(stream, 0) + 1
+                return
         try:
             frame = _frame_of(stream, data, step_id=self._step_id)
         except Exception as exc:  # noqa: BLE001  单帧抽取异常不得冒泡到 CARLA
@@ -3667,6 +3772,49 @@ class BuiltinScenario(CustomScenarioBase):
                 self._frame_pending -= 1
             SENSOR_FRAMES_DROPPED_TOTAL.labels(stream=stream).inc()
             self._frame_drops[stream] = self._frame_drops.get(stream, 0) + 1
+
+    def _edge_frame_fps(self, stream: str) -> float:
+        """取 EdgeLink 对某流的上行限频（Hz，V3.12.3）；无 hook/未知流返回 0。"""
+        provider = self._edge_link_fps
+        if provider is None:
+            return 0.0
+        if self._edge_link_fps_cache is None:
+            try:
+                self._edge_link_fps_cache = dict(provider() or {})
+            except Exception as exc:  # noqa: BLE001  早筛失败降级为不筛
+                logger.debug(f"edge_link_fps query failed: {exc}")
+                self._edge_link_fps_cache = {}
+        try:
+            return float(self._edge_link_fps_cache.get(stream, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _passes_edge_gate(self, stream: str, data: Any) -> bool:
+        """采集端早筛（V3.12.3）：按采集时刻 timestamp 与上行限频判是否放行。
+
+        - ``fps<=0`` 或时间戳缺失/非正：不筛（放行）；
+        - 首帧放行；超频（间隔 < 1/fps）丢弃且不推进基线（相对上次接受帧判定）；
+        - 时间戳停滞/回退：放行（由 EdgeLink 墙钟轴兜底限频）。
+        """
+        fps = self._edge_frame_fps(stream)
+        if fps <= 0.0:
+            return True
+        try:
+            ts = float(getattr(data, "timestamp", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts <= 0.0:
+            return True
+        last = self._gate_last_ts.get(stream)
+        if last is None:
+            self._gate_last_ts[stream] = ts
+            return True
+        if ts <= last + 1e-9:
+            return True
+        if ts - last < (1.0 / fps) - 1e-9:
+            return False
+        self._gate_last_ts[stream] = ts
+        return True
 
     def _ensure_frame_worker(self) -> None:
         """惰性启动传感器编码线程（幂等）。"""
@@ -3792,6 +3940,8 @@ class BuiltinScenario(CustomScenarioBase):
                     frame = self._overview_queue.get_nowait()
                 except queue.Empty:
                     break
+            # V3.12.3：编码期间置忙（回调线程据此整帧跳过拷贝，防编码积压）
+            self._overview_encoding = True
             started = time.perf_counter()
             try:
                 self._dispatch_sensor_data(
@@ -3800,6 +3950,7 @@ class BuiltinScenario(CustomScenarioBase):
             except Exception as exc:  # noqa: BLE001
                 self._warn_frame_error("overview", frame.stream, exc)
             finally:
+                self._overview_encoding = False
                 self._track_overview_encode_cost(time.perf_counter() - started)
 
     def _overview_quality(self) -> int:
@@ -4032,6 +4183,8 @@ class BuiltinScenario(CustomScenarioBase):
 
         if stream == STREAM_DEPTH:
             raw, width, height = self._raw_image(data)
+            # V3.12.3：未装配 hub/recorder/sink 时 meters 未赋值导致 UnboundLocalError
+            meters: bytes = b""
             if (
                 self._frame_hub is not None
                 or self._recorder is not None
@@ -4147,6 +4300,14 @@ class BuiltinScenario(CustomScenarioBase):
         if sink is None or not payload:
             return
         if step_id is not None:
+            # V3.12.3：超龄帧不上行（仍进 FrameHub/录制/ROS）——编码队列积压后旧
+            # step_id 帧晚于新帧发出，会使车端单调 max 回显滞后并触发帧屏障超时。
+            current = self._step_id
+            if (
+                current is not None
+                and int(step_id) < int(current) - _EDGE_FEED_MAX_AGE_STEPS
+            ):
+                return
             meta = {**meta, "step_id": int(step_id)}
         try:
             sink(stream, sim_ts, wall_ts_ns, payload, meta)

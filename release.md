@@ -5873,3 +5873,70 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `deployment_and_operations.md`：版本头 → V3.12.2；真 SIL 排障速查表补帧屏障阻塞/结论展示行；新增 `### V3.12.1 → V3.12.2` 升级章节。
 - `docs/单机部署指南.md`：版本头 → V3.12.2；`huntersim version` 预期 3.12.2；真 SIL 配置项补 V3.12.2 说明与验收条目；故障速查表补 V3.12.2 行。
 - `.env.example`：V3.12.2 说明并入 V3.12.0 注释行（`EDGE_LINK_FRAME_BARRIER_SLACK_STEPS=10`），保持极简模板 <100 行。
+---
+
+## V3.12.3 — 真 SIL 上行吞吐/积压修复：采集时刻 sim_ts 限频 + 采集端早筛 + Lidar sensor_tick + 场景状态机仿真时钟 + 日志口径
+
+**发布日期**：2026-12-18
+**版本定位**：问题修复（patch）。依据 2026-12-18 真 SIL 现场复测日志（仿真端 `huntersim up` 日志 + 车端 `hunter_sil_up.sh` 日志 + `/viz` 截图）修复上行吞吐/积压与少量假象；配套 HunterEdge V0.5.3（`hunter_sil_up.sh` 判读三处修复）/ HunterCore V1.30.3（无契约变更）。**无新增/修改环境变量与契约（仍 1.1.0）**。
+
+### 根因 / 背景（现场真 SIL 日志诊断）
+
+| 编号 | 问题 | 后果 |
+|------|------|------|
+| P0 | EdgeLink 上行限频按「处理时刻墙钟」判定，编码队列积压后恢复时与采集节奏错拍 | 突发误丢（限流丢弃异常升高）或旧步帧晚发，车端单调 max 回显滞后 |
+| P0 | Lidar 蓝图未设 `sensor_tick`（旋转频率 10Hz 但每仿真 tick 出帧） | 每 tick 出一帧 2MB 级点云，打满编码线程与上行，`max_block_ms=1000` 又把仿真 tick 拖慢 |
+| P0 | `overview` 编码阻塞/队列积压时仍整帧 `bytes(raw_data)` 拷贝；depth 分发在无 hub/recorder/sink 时 `meters` 未赋值 | 编码积压放大 tick 抖动；特定路径 `UnboundLocalError` |
+| P1 | `_feed_edge_link` 对超龄 `step_id` 帧仍上行 | 编码积压后旧步晚发使车端单调 max 回显滞后，触发帧屏障超时 |
+| P1 | 场景状态机 `elapsed/progress` 仍按墙钟（V3.12.2 只修了 `custom_scenario`） | `/viz` 进度与仿真时钟不同源 |
+| P1 | 日志噪声：`ego_speed_stuck` 缺前向/转向与运行态 autopilot；`_diagnose_edge_physical_stuck` 在 SIL 边控路径沿用脚本卡滞状态机；事件动作说明每 tick 刷屏 | 排障误判、证据被淹没 |
+| 车端配套 | `hunter_sil_up.sh` 无会话态概念且 ⑦ 深度只看 <1Hz | ② 后误报「旧轮警示/继续待命」、心跳误打「待命」贴旧行、0.5Hz 低频档被误判稀疏阻断 ✓（见 HunterEdge V0.5.3） |
+
+### 变更
+
+**A. 上行吞吐与积压（`cloud/edge_link.py` / `platform_adapter/executor.py` / `scene_runner/*` / `sensor_sim/sensor_factory.py`）**
+
+1. `EdgeLinkRuntime` 限频改按**采集时刻 sim_ts**：新增 `_last_attempt_sim` 与 `_last_attempt_ts` 双轴（sim 轴优先，sim 停滞/回退回退墙钟轴），`_rate_allowed_locked()` 统一判定；超频帧不推进基线、首帧放行；`ego_state` 同规则且限频丢弃计入 `_rate_drops`（面板与车端诊断同口径）。
+2. 新增只读 `frame_fps_map()`（各流限频表）；`executor` 注入 `hooks["edge_link_fps"]`，`SceneRunnerService` 透传 `edge_link_fps`，`BuiltinScenario` 在采集回调 `bytes(raw_data)` 拷贝前做**采集端早筛** `_passes_edge_gate`（sink + fps 双非空才启用，`fps<=0`/无时间戳恒放行，超频不推进基线，时间戳停滞/回退放行）。
+3. Kafka producer `max_block_ms` 1000→**250**（限制编码线程上行阻塞上限，失败路径不变）。
+4. Lidar 蓝图 `sensor_tick = 1/rotation_frequency_hz`（10Hz→0.1s），与旋转频率对齐。
+5. `overview` 编码线程 `try/finally` 维护 `_overview_encoding`，回调侧「编码忙或队列非空」整帧跳过（不拷贝）；depth 分发 `meters: bytes = b""` 修复无出口 `UnboundLocalError`；`_feed_edge_link` 超龄超过 `_EDGE_FEED_MAX_AGE_STEPS=5` 步的 `step_id` 帧不上行（仍进 FrameHub/录制/ROS）。
+6. `SceneStateManager` 新增 `set_sim_elapsed()`（仅 RUNNING 生效，PAUSED/终态冻结，新一次运行重置），`SceneRunnerService` 主循环注入 `sim_time`，`/viz` elapsed/progress 与仿真时钟同源。
+
+**B. 现场日志口径与诊断**
+
+1. `_warn_ego_speed_stuck` 增打前向投影速度 `fwd=` 与 `steer=`，`autopilot=` 改报运行态 `_has_autopilot(self._ego)`（不再误报场景配置值）。
+2. `_diagnose_edge_physical_stuck`（SIL 边控路径）为**仅诊断**：`ego_physical_stuck_edge` WARN / `ego_physical_stuck_edge_recovered` INFO，不改控制输出（脚本卡滞状态机仅脚本地图）。
+3. 事件动作说明日志（`expectation_baseline` / `deferred_to_edge_control` 等）按 event/action 去重一次（`_log_action_once`），不再逐 tick 刷屏；重下发场景重置早筛/编码忙/去重状态。
+
+**C. 测试**
+
+- 新增 `tests/test_v3123_sil_throughput.py`（24 项）：sim_ts 双轴限频/首帧放行/停滞回退墙钟/超频不推进/`ego_state` 计入 `_rate_drops`/`frame_fps_map`/`max_block_ms=250`；采集端早筛（sink+fps 双非空、超频不拷贝不入队、无 sink 不回退旧语义、时间戳停滞放行）；overview 忙/积压跳过；depth 无出口不抛；`_feed_edge_link` 超龄不上行；事件日志去重；`ego_speed_stuck` 文案与运行态 autopilot；边控物理卡滞仅诊断与恢复；`SceneStateManager.set_sim_elapsed` 注入/冻结/重置；Lidar `sensor_tick` 对齐。
+
+### 验证
+
+- 新增专项 `pytest tests/test_v3123_sil_throughput.py -q`：**24 passed**。
+- 全量 `pytest tests -q`：**2091 passed**（V3.12.2 基线 2067 → 净增 24）；`flake8 src tests` 0 告警；`mypy src/hunter_sim`（strict）0 错误。
+- 契约对齐：HunterCore `scripts/verify_data_layer.py` **37 项**全过（本版无契约变更）。
+
+### 分发
+
+镜像 tag `hunter-sim:3.12.3`；`pyproject.toml` 版本 `3.12.3`。
+
+### 向后兼容与行为变化
+
+- **不新增/修改环境变量与契约**（仍 1.1.0）；`EDGE_LINK_ENABLED=false` 时与 V3.12.2 完全一致。
+- **上行频率口径**：限频改为按采集时刻 `sim_ts`（双轴隔离），上行帧更均匀、不再在编码积压后突发误丢/旧步晚发；`ego_state` 限频丢弃计入面板 `限流丢弃`。
+- **Lidar 出帧**：`sensor_tick` 对齐旋转频率后不再每 tick 出帧，点云帧率与旋转频率/`EDGE_LINK_LIDAR_FPS` 一致。
+- **`/viz` 场景进度**：改为仿真时钟 elapsed/progress（暂停/终态冻结）。
+- **日志**：事件动作说明去重；`ego_speed_stuck` 增 `fwd=/steer=` 与运行态 autopilot；SIL 边控路径物理卡滞仅 WARN/INFO 诊断不改控。
+- **配套版本**：HunterEdge V0.5.3（`hunter_sil_up.sh` 三处判读修复）；HunterCore V1.30.3（无契约变更，配套说明 + 门禁 37 项）。
+
+### 文档同步明细
+
+- `pyproject.toml`：`version` 3.12.2 → **3.12.3**。
+- `README.md`：当前版本 → 3.12.3，补丁清单追加 V3.12.3 要点；契约说明补 V3.12.3（键集不变）；`EDGE_LINK_` 行补限频/早筛说明；门禁基线 → 2091 passed。
+- `user_manual.md`：版本头 → V3.12.3；§5.17 补 V3.12.3 口径表；FAQ 增 V3.12.3 问答。
+- `deployment_and_operations.md`：版本头 → V3.12.3；真 SIL 排障速查表补 V3.12.3 行；新增 `### V3.12.2 → V3.12.3` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.3；补充预期补 V3.12.3 条目（`huntersim version` 预期 `3.12.3`）。
+- `.env.example`：本次无新增环境变量，保持极简模板 <100 行不改动。
