@@ -71,7 +71,11 @@ from hunter_sim.sensor_sim.mcap_recorder import (
     build_pointcloud2_message,
 )
 from hunter_sim.sensor_sim.profiles import resolve_profiles
-from hunter_sim.sensor_sim.sensor_factory import RGBCameraConfig, SensorBlueprintFactory
+from hunter_sim.sensor_sim.sensor_factory import (
+    RGBCameraConfig,
+    SensorBlueprintFactory,
+    SensorConfigBundle,
+)
 from hunter_sim.sensor_sim.sensor_mount import (
     SensorMountManager,
     load_overview_camera_config,
@@ -182,6 +186,15 @@ _EGO_LANE_WHEELBASE_M = 2.9
 _EGO_LANE_MAX_STEER_RAD = 0.7
 #: 车道保持转向重算间隔（秒）：降低 get_waypoint RPC 频率，间隔内保持上次转向。
 _EGO_LANE_STEER_INTERVAL_S = 0.1
+#: V3.12.4：真 SIL 航点下发（boot 帧 meta.waypoints）——沿 ego 实际出生车道链
+#: ``next(step)`` 生成；步长/点数/间距约束对齐车端 gen_sil_waypoints.py。
+_SIL_WAYPOINT_STEP_M = 20.0
+_SIL_WAYPOINT_COUNT = 8
+_SIL_WAYPOINT_MIN_GAP_M = 2.0
+_SIL_WAYPOINT_FIRST_CLEARANCE_M = 0.30
+_SIL_WAYPOINT_MAX_HEADING_DIFF_DEG = 90.0
+#: V3.12.4：真 SIL 下环视相机帧率上限（1080p 编码 121~163ms/帧拖累 RTF）。
+_SIL_OVERVIEW_MAX_FPS = 5.0
 #: V3.8.6：物理卡滞判定窗口（秒）：油门高却几乎不动持续超此时长→停油保持制动。
 _EGO_PHYS_STUCK_S = 3.0
 #: V3.8.8：卡滞 latch 恢复探测——原实现 latch 后施加 brake=_EGO_BRAKE_HOLD 使车速
@@ -417,6 +430,7 @@ class BuiltinScenario(CustomScenarioBase):
         seed: Optional[int] = None,
         case_key: str = "",
         edge_link_fps: Optional[Callable[[], dict[str, float]]] = None,
+        edge_link_waypoints_sink: Optional[Callable[..., Any]] = None,
     ) -> None:
         super().__init__(config, state_manager, event_detector)
         self._transform_factory = transform_factory
@@ -498,6 +512,9 @@ class BuiltinScenario(CustomScenarioBase):
         self._edge_link_fps = edge_link_fps
         self._edge_link_fps_cache: Optional[dict[str, float]] = None
         self._gate_last_ts: dict[str, float] = {}
+        # V3.12.4：SIL 航点下发回调与本次生成结果（boot 帧 meta.waypoints）
+        self._edge_link_waypoints_sink = edge_link_waypoints_sink
+        self._sil_waypoints: list[dict[str, float]] = []
         # 环视编码忙标志（回调线程只读；编码线程 try/finally 维护，忙时整帧跳过拷贝）
         self._overview_encoding: bool = False
         # 事件动作说明日志去重（V3.12.3：同 event/action 只打首次，避免逐 tick 刷屏）
@@ -744,6 +761,7 @@ class BuiltinScenario(CustomScenarioBase):
         # V3.12.3：重下发场景重置采集早筛/环视忙标志/事件日志去重
         self._gate_last_ts = {}
         self._edge_link_fps_cache = None
+        self._sil_waypoints = []
         self._overview_encoding = False
         self._deferred_logged_events.clear()
         self._traveled_distance_m = 0.0
@@ -803,6 +821,8 @@ class BuiltinScenario(CustomScenarioBase):
         self._attach_sim_sensors(world, library)
         logger.info("scenario_setup stage=motion")
         self._configure_ego_motion(world)
+        # V3.12.4：真 SIL 下沿 ego 实际出生车道链生成航点（boot 帧下发车端）
+        self._publish_sil_waypoints(world)
 
         logger.info(
             f"Builtin scenario '{self._config.scene_id}' ready: "
@@ -1656,6 +1676,138 @@ class BuiltinScenario(CustomScenarioBase):
         self._ego_manual_speed = speed
         logger.info(f"Ego initial speed set via manual control: {speed:.1f} m/s")
 
+    def _publish_sil_waypoints(self, world: Any) -> None:
+        """V3.12.4：沿 ego 实际出生车道链生成 SIL 航点并登记到 EdgeLink。
+
+        车端 mapping cruise（纯方位角 P 控制、无避障）消费的是静态航点文件
+        ``sil_waypoints_<map>.yaml``，其航点取自地图 spawn 列表前若干点，与仿真端
+        按 scene_key 散列选出的实际出生位姿无关：车从出生点斜插首个静态航点会冲向
+        路外卡死（实测 22.5m 后草地/路缘物理卡滞，航点 #0 永不推进，车辆全程不动）。
+        故由仿真端在 setup 末尾基于 ``_ego_spawn`` 沿行车道 ``next()`` 生成航点，
+        经 EdgeLink boot 帧 ``meta.waypoints`` 下发，车端落盘后再启动巡航。
+        """
+        if self._edge_link_waypoints_sink is None or self._ego_spawn is None:
+            return
+        waypoints = self._generate_lane_waypoints(world)
+        if not waypoints:
+            logger.warning(
+                "sil_waypoints_unavailable: scene=%s 无法沿出生车道生成航点"
+                "（地图接口缺失/出生点不在行车道上），车端将回退静态航点文件",
+                self._config.scene_id,
+            )
+            return
+        self._sil_waypoints = waypoints
+        try:
+            accepted = self._edge_link_waypoints_sink(waypoints)
+        except Exception as exc:  # noqa: BLE001  航点下发失败不阻断场景
+            logger.warning(f"sil_waypoints_sink failed: {exc}")
+            return
+        spawn = self._ego_spawn
+        first = waypoints[0]
+        last = waypoints[-1]
+        logger.info(
+            "sil_waypoints_ready: scene=%s count=%d accepted=%s "
+            "spawn=(%.2f,%.2f,yaw=%.1f) first=(%.2f,%.2f,yaw=%.1f) last=(%.2f,%.2f)",
+            self._config.scene_id,
+            len(waypoints),
+            accepted if isinstance(accepted, int) else "n/a",
+            spawn.x,
+            spawn.y,
+            spawn.yaw_deg,
+            first["x"],
+            first["y"],
+            math.degrees(first["yaw"]),
+            last["x"],
+            last["y"],
+        )
+
+    def _generate_lane_waypoints(self, world: Any) -> list[dict[str, float]]:
+        """沿自车出生车道中心线生成 SIL 航点（CARLA 原始系，yaw 为弧度）。
+
+        约束对齐车端 ``gen_sil_waypoints.py`` / ``sil_waypoints.example.yaml``：
+        首点距出生位姿 >0.30m、相邻间距 ≥2m、落在行车道中心线；车道朝向与车头
+        夹角 >90°（异常出生朝向）时放弃回退车端静态航点。
+        """
+        spawn = self._ego_spawn
+        if spawn is None:
+            return []
+        try:
+            carla_map = world.get_map()
+            get_waypoint = getattr(carla_map, "get_waypoint", None)
+            if not callable(get_waypoint):
+                return []
+            try:
+                import carla  # noqa: PLC0415  真实 CARLA 环境下用原生 Location
+
+                location: Any = carla.Location(x=spawn.x, y=spawn.y, z=spawn.z)
+                lane_type: Any = carla.LaneType.Driving
+            except ImportError:
+                location = SimpleNamespace(x=spawn.x, y=spawn.y, z=spawn.z)
+                lane_type = None
+            if lane_type is not None:
+                try:
+                    waypoint = get_waypoint(
+                        location, project_to_road=True, lane_type=lane_type
+                    )
+                except TypeError:
+                    waypoint = get_waypoint(location, project_to_road=True)
+            else:
+                waypoint = get_waypoint(location, project_to_road=True)
+            if waypoint is None:
+                return []
+            lane_yaw = float(waypoint.transform.rotation.yaw)
+            heading_diff = abs(self._wrap_deg(lane_yaw - float(spawn.yaw_deg)))
+            if heading_diff > _SIL_WAYPOINT_MAX_HEADING_DIFF_DEG:
+                logger.warning(
+                    "sil_waypoints_heading_mismatch: spawn_yaw=%.1f lane_yaw=%.1f "
+                    "diff=%.1f°；放弃车道航点生成",
+                    spawn.yaw_deg,
+                    lane_yaw,
+                    heading_diff,
+                )
+                return []
+            advance = getattr(waypoint, "next", None)
+            if not callable(advance):
+                return []
+            points: list[dict[str, float]] = []
+            current = waypoint
+            attempts = 0
+            while len(points) < _SIL_WAYPOINT_COUNT and attempts < _SIL_WAYPOINT_COUNT * 3:
+                attempts += 1
+                # 必须沿当前点继续前进（若固定绑定链头 next，每轮都拿到同一个点，
+                # 相邻间距 0 被滤掉后只能产出 1 个航点）
+                step_next = getattr(current, "next", None)
+                if not callable(step_next):
+                    break
+                nxt = step_next(_SIL_WAYPOINT_STEP_M)
+                if not nxt:
+                    break
+                current = nxt[0]
+                transform = current.transform
+                loc = transform.location
+                rot = transform.rotation
+                point = {
+                    "x": round(float(loc.x), 2),
+                    "y": round(float(loc.y), 2),
+                    "z": round(float(loc.z), 2),
+                    "yaw": round(math.radians(float(rot.yaw)), 4),
+                }
+                if points:
+                    gap = math.hypot(
+                        point["x"] - points[-1]["x"], point["y"] - points[-1]["y"]
+                    )
+                else:
+                    gap = math.hypot(point["x"] - spawn.x, point["y"] - spawn.y)
+                    if gap <= _SIL_WAYPOINT_FIRST_CLEARANCE_M:
+                        continue
+                if gap < _SIL_WAYPOINT_MIN_GAP_M:
+                    continue
+                points.append(point)
+            return points
+        except Exception as exc:  # noqa: BLE001  Mock / 地图接口差异
+            logger.debug(f"sil waypoint lane probe failed: {exc}")
+            return []
+
     def _resolve_ego_drive_mode(self, world: Any) -> str:
         """决定自车纵向驱动方式：manual（确定性）或 tm（Traffic Manager）。"""
         forced = str(
@@ -1977,6 +2129,17 @@ class BuiltinScenario(CustomScenarioBase):
         self._post_tick_done = True
         ego_cmds: list[str] = []
         ego_cfg = self._config.ego_vehicle
+        if self._ego is not None and self._control_driver is not None:
+            # V3.12.4：setup 在首 tick 前下发的 set_autopilot(False) 可能被 TM 静默
+            # 丢弃（TM 尚未同步该 Actor），首 tick 后再固化一次（幂等），避免残留
+            # autopilot 与车端 /cmd_vel 抢控制权。
+            set_autopilot = getattr(self._ego, "set_autopilot", None)
+            if callable(set_autopilot):
+                try:
+                    set_autopilot(False)
+                    ego_cmds.append("autopilot=off")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"post-tick ego autopilot disable failed: {exc}")
         if (
             self._ego is not None
             and ego_cfg.autopilot
@@ -2734,6 +2897,11 @@ class BuiltinScenario(CustomScenarioBase):
         projected = self._projected_speed(self._ego, forward)
         fwd = projected if projected is not None else actual
         steer = round(float(self._ego_ctrl_steer), 2)
+        # V3.12.4：edge_link 接管时 TM autopilot 已解除，真 CARLA 无 get_autopilot
+        # 探测接口，_has_autopilot 恒 True 会成假值；按控制源实报 False。
+        autopilot_running = (
+            False if self._control_driver is not None else self._has_autopilot(self._ego)
+        )
         logger.warning(
             "ego_speed_stuck: desired=%.1f m/s actual=%.2f m/s fwd=%.2f m/s "
             "(throttle=%.2f brake=%.2f steer=%.2f) "
@@ -2749,7 +2917,7 @@ class BuiltinScenario(CustomScenarioBase):
             now - self._slow_since_s,
             walkers or "无",
             len(self._tm_managed),
-            self._has_autopilot(self._ego),
+            autopilot_running,
             control_source,
         )
 
@@ -3605,6 +3773,70 @@ class BuiltinScenario(CustomScenarioBase):
             return
         self._sensors.append(sensor)
 
+    def _cap_bundle_to_edge_fps(self, bundle: SensorConfigBundle) -> SensorConfigBundle:
+        """V3.12.4：真 SIL 下把传感器蓝图出帧率收缩到上行限频（min(profile, edge_fps)）。
+
+        采集端早筛（V3.12.3）只在回调入口丢弃拷贝/入队，CARLA 渲染与回调本身仍
+        按型号剖面出帧：现场 rgb/depth 1280×720@30fps（sensor_tick=1/30，每
+        1.67 tick 渲染两台相机）、imu 100Hz，而 EDGE_LINK 上行限频 rgb 10 /
+        depth 1 / imu 50，实测 RTF 被拖到 0.29×（50Hz 固定步变 14.5Hz），进而
+        连锁触发看门狗/帧屏障超时。此处按 min(profile, 上行限频) 收缩蓝图出帧率：
+        上行等价而渲染/回调负载大幅下降（depth 30→1Hz 渲染降 30 倍）。
+        """
+        if self._edge_link_fps is None:
+            return bundle
+        try:
+            fps_map = self._edge_link_fps() or {}
+        except Exception as exc:  # noqa: BLE001  限频表读取失败保持剖面原值
+            logger.debug(f"edge_link fps map read failed: {exc}")
+            return bundle
+        updates: dict[str, Any] = {}
+        caps: list[str] = []
+        try:
+            rgb_fps = float(fps_map.get("rgb", 0.0) or 0.0)
+            depth_fps = float(fps_map.get("depth", 0.0) or 0.0)
+            lidar_hz = float(fps_map.get("lidar", 0.0) or 0.0)
+            imu_hz = float(fps_map.get("imu", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return bundle
+        if (
+            bundle.rgb_camera is not None
+            and 0.0 < rgb_fps < bundle.rgb_camera.fps
+        ):
+            updates["rgb_camera"] = bundle.rgb_camera.model_copy(
+                update={"fps": rgb_fps}
+            )
+            caps.append(f"rgb={bundle.rgb_camera.fps:g}->{rgb_fps:g}Hz")
+        if (
+            bundle.depth_camera is not None
+            and 0.0 < depth_fps < bundle.depth_camera.fps
+        ):
+            updates["depth_camera"] = bundle.depth_camera.model_copy(
+                update={"fps": depth_fps}
+            )
+            caps.append(f"depth={bundle.depth_camera.fps:g}->{depth_fps:g}Hz")
+        if (
+            bundle.lidar is not None
+            and 0.0 < lidar_hz < bundle.lidar.rotation_frequency_hz
+        ):
+            updates["lidar"] = bundle.lidar.model_copy(
+                update={"rotation_frequency_hz": lidar_hz}
+            )
+            caps.append(
+                f"lidar={bundle.lidar.rotation_frequency_hz:g}->{lidar_hz:g}Hz"
+            )
+        if bundle.imu is not None and 0.0 < imu_hz < bundle.imu.frequency_hz:
+            updates["imu"] = bundle.imu.model_copy(update={"frequency_hz": imu_hz})
+            caps.append(f"imu={bundle.imu.frequency_hz:g}->{imu_hz:g}Hz")
+        if not updates:
+            return bundle
+        logger.info(
+            "Sim sensor profile capped to EdgeLink uplink fps: %s "
+            "(V3.12.4 降低 CARLA 渲染/回调负载提 RTF)",
+            " ".join(caps),
+        )
+        return bundle.model_copy(update=updates)
+
     def _attach_sim_sensors(self, world: Any, library: Any) -> None:
         """按 ``config.sensors`` 型号剖面挂载仿真传感器（V3.0.0）。
 
@@ -3641,6 +3873,8 @@ class BuiltinScenario(CustomScenarioBase):
             return
 
         bundle = resolve_profiles([spec.profile for spec in specs])
+        # V3.12.4：真 SIL 下把蓝图出帧率收缩到上行限频（降 CARLA 渲染/回调负载）
+        bundle = self._cap_bundle_to_edge_fps(bundle)
         try:
             blueprints = SensorBlueprintFactory(library).create_bundle(bundle)
         except Exception as exc:  # noqa: BLE001  蓝图库异常不得阻断场景
@@ -3694,11 +3928,24 @@ class BuiltinScenario(CustomScenarioBase):
             logger.info("Overview camera disabled by sensor config")
             return
         try:
+            requested_fps = float(config.get("fps", 10.0))
+            if (
+                self._edge_link_sink is not None
+                and requested_fps > _SIL_OVERVIEW_MAX_FPS
+            ):
+                # V3.12.4：真 SIL 下环视编码（1080p 单帧 120~160ms）抢 CPU 拖低 RTF，
+                # 可视化帧率上限 5Hz（数据链路不受影响）。
+                logger.info(
+                    "Overview camera fps capped for SIL: %g -> %g Hz",
+                    requested_fps,
+                    _SIL_OVERVIEW_MAX_FPS,
+                )
+                requested_fps = _SIL_OVERVIEW_MAX_FPS
             camera_config = RGBCameraConfig(
                 width=int(config.get("width", 1920)),
                 height=int(config.get("height", 1080)),
                 fov_deg=float(config.get("fov_deg", 100.0)),
-                fps=float(config.get("fps", 10.0)),
+                fps=requested_fps,
             )
             blueprint = SensorBlueprintFactory(library).create(
                 SensorType.RGB_CAMERA, camera_config

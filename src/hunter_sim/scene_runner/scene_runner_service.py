@@ -105,6 +105,8 @@ class SceneRunnerService:
         edge_link_sink: 真 SIL 传感器上行馈送回调（复用已编码产物）。
         edge_link_stats: 真 SIL 链路诊断回调（V3.9.0，供 sim_status/sim_telemetry
             的 ``edge_link`` 段；未装配时为 None，报文不带该段）。
+        edge_link_waypoints_sink: 真 SIL 航点下发回调（V3.12.4，场景 setup 末尾
+            登记车道链航点，随会话 boot 帧下发车端；未装配时为 None）。
         clock_hook: 仿真时钟广播回调（V3.11.0，每 tick 后 ``(sim_time, step_id)``；
             ROS /clock 发布等出口由 executor 装配）。
         frame_hub: 传感器帧汇聚中心（控制面 MJPEG/截图取用）。
@@ -144,6 +146,7 @@ class SceneRunnerService:
         edge_link_sink: Optional[Callable[..., Any]] = None,
         edge_link_stats: Optional[Callable[[], dict[str, Any]]] = None,
         edge_link_fps: Optional[Callable[[], dict[str, float]]] = None,
+        edge_link_waypoints_sink: Optional[Callable[[list[dict[str, Any]]], Any]] = None,
         clock_hook: Optional[Callable[[float, int], None]] = None,
     ) -> None:
         self._world = world
@@ -168,6 +171,8 @@ class SceneRunnerService:
         self._edge_link_stats = edge_link_stats
         # V3.12.3：各流上行限频表（采集端早筛，超频帧拷贝前丢弃）
         self._edge_link_fps = edge_link_fps
+        # V3.12.4：航点下发回调（场景 setup → EdgeLink boot 帧 meta.waypoints）
+        self._edge_link_waypoints_sink = edge_link_waypoints_sink
         # Sensor Emulator 出口（FrameHub → MJPEG/截图；McapRecorder → sensor_file）
         self._frame_hub = frame_hub
         self._recorder = recorder
@@ -512,6 +517,7 @@ class SceneRunnerService:
                     control_driver=self._control_driver,
                     edge_link_sink=self._edge_link_sink,
                     edge_link_fps=self._edge_link_fps,
+                    edge_link_waypoints_sink=self._edge_link_waypoints_sink,
                     seed=seed,
                     case_key=case_key,
                 )
@@ -782,12 +788,13 @@ class SceneRunnerService:
         # 新场景重置加速度估计器，避免沿用上场景末的速度历史造成首帧假尖峰。
         self._accel_prev_fwd = None
         self._accel_ema = 0.0
-        timeout_time = (
-            time.perf_counter() + self._config.timeout_seconds
-            if self._config
-            else time.perf_counter() + 7200.0
-        )
-
+        # V3.12.4：场景超时改仿真时钟主判据（与 duration 同源 sim_time = tick×0.02）。
+        # 旧版用墙钟 timeout_seconds：RTF 0.29 时 655.8s 墙钟只推进到 sim 190.1s
+        # （duration 218.6 未达）就被误判 FAILED("Timeout")。墙钟硬上限仅兜底
+        # 仿真时钟彻底不前进的极端卡死（RTF < 0.083）。
+        sim_timeout_s = float(self._config.timeout_seconds) if self._config else 7200.0
+        wall_timeout_s = max(120.0, sim_timeout_s * 4.0)
+        wall_deadline = time.perf_counter() + wall_timeout_s
         while not self._stop_event.is_set():
             t0 = time.perf_counter()
 
@@ -796,12 +803,30 @@ class SceneRunnerService:
             # 线程排进来的读数与收尾调用会全部等到循环结束，等价于「永远超时降级」。
             self._mailbox.drain()
 
-            # 超时检查
-            if time.perf_counter() > timeout_time:
-                logger.warning("Scene timeout, stopping")
+            # V3.11.0：sim_time = tick_count × 固定步长，全链路唯一时钟源
+            sim_time = tick_count * delta_seconds
+
+            # 超时检查（V3.12.4：仿真时钟主判据 + 墙钟硬上限兜底）
+            if sim_time > sim_timeout_s:
+                logger.warning(
+                    "Scene timeout (sim clock), stopping: sim_time=%.1fs > %.1fs",
+                    sim_time,
+                    sim_timeout_s,
+                )
                 with self._lock:
                     if self._state_mgr and self._state_mgr.status == SceneStatus.RUNNING:
                         self._state_mgr.transition_to(SceneStatus.FAILED, "Timeout")
+                break
+            if time.perf_counter() > wall_deadline:
+                logger.warning(
+                    "Scene wall-clock timeout, stopping: wall>%.1fs sim_time=%.1fs "
+                    "(RTF too low)",
+                    wall_timeout_s,
+                    sim_time,
+                )
+                with self._lock:
+                    if self._state_mgr and self._state_mgr.status == SceneStatus.RUNNING:
+                        self._state_mgr.transition_to(SceneStatus.FAILED, "WallTimeout")
                 break
 
             # 暂停等待：仍按周期上报 sim_status(PAUSED)，否则平台看不到暂停态
@@ -818,8 +843,6 @@ class SceneRunnerService:
 
             try:
                 # 执行场景 tick
-                # V3.11.0：sim_time = tick_count × 固定步长，全链路唯一时钟源
-                sim_time = tick_count * delta_seconds
                 if self._scenario is not None:
                     # V3.12.2：elapsed 按仿真时钟驱动（与 timestamp/sim_time 同源）
                     self._scenario._update_elapsed(sim_time)

@@ -5940,3 +5940,73 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `deployment_and_operations.md`：版本头 → V3.12.3；真 SIL 排障速查表补 V3.12.3 行；新增 `### V3.12.2 → V3.12.3` 升级章节。
 - `docs/单机部署指南.md`：版本头 → V3.12.3；补充预期补 V3.12.3 条目（`huntersim version` 预期 `3.12.3`）。
 - `.env.example`：本次无新增环境变量，保持极简模板 <100 行不改动。
+
+## V3.12.4 — 真 SIL 闭环修复：boot 航点下发（沿 ego 出生车道链）+ 场景超时仿真时钟口径 + RTF 降载 + 控制模式/诊断
+
+**发布日期**：2026-12-18
+**版本定位**：问题修复（patch）。依据 2026-12-18 真 SIL 现场日志（仿真端 `huntersim up` 日志 + 车端 `hunter_sil_up.sh` SIL 日志 + `/viz` 截图：场景下发后车辆一直不动、场景跑到一半被判 `FAILED("Timeout")`、RTF ≈0.29×）定位并修复整条 SIL 闭环的四处根因；配套 HunterEdge V0.5.4（boot 航点落盘 + 校验/回退）/ HunterCore V1.30.4（schema `meta.waypoints` 可选字段）。**无新增/修改环境变量**。
+
+### 根因 / 背景（现场真 SIL 日志诊断）
+
+| 编号 | 问题 | 后果 |
+|------|------|------|
+| P0-A | 车端 mapping cruise 消费的静态 `sil_waypoints_<map>.yaml` 取自地图 spawn 列表前 8 点，与仿真端按 scene_key 散列选出的**实际出生位姿**无关 | 车从出生点 (503.56,41.73) 斜插首个静态航点，冲出路边后物理楔死：`throttle=0.84`、`steer≈±1`、实际速度 0↔0.3~0.56 方波、`ego_physical_stuck_edge` 持续，车辆全程不动 |
+| P0-B | `_run_loop_body` 超时用墙钟 `perf_counter() + timeout_seconds`（`max(60, duration*3)=655.8s`） | RTF 0.29 时 656s 墙钟仅推进 sim 190.1s（duration 218.6 未达）就误判 `FAILED("Timeout")` |
+| P0-RTF | rgb/depth 蓝图 30fps（`sensor_tick=1/30`）、imu 100Hz、overview 1920×1080@10fps 编码 121~163ms/帧，与 `EDGE_LINK` 上行限频（rgb 10/depth 1/imu 50）严重不匹配 | CARLA 渲染/回调/编码打满 CPU，50Hz 固定步变 14.5Hz（RTF 0.29×），连锁触发看门狗/帧屏障超时 |
+| P1-D | `_has_autopilot` 在真 CARLA 恒 True（无 `get_autopilot` 接口）；setup 期 `set_autopilot(False)` 可能被 TM 静默丢弃 | `ego_speed_stuck autopilot=True` 与「已解除 TM」矛盾；残留 autopilot 与车端 `/cmd_vel` 抢控制权 |
+
+### 变更
+
+**A. SIL 航点下发（`cloud/edge_link.py` / `platform_adapter/executor.py` / `scene_runner/*`）**
+
+1. `EdgeLinkRuntime`：新增 `_waypoints` / `set_waypoints()`（过滤非法与非有限项、x/y/z round 2、yaw round 4、上限 `_SIL_WAYPOINTS_MAX=32` 与 HunterCore schema `maxItems` 对齐）、boot 帧 `meta.waypoints`（仅 boot 帧、`self._waypoints` 非空才写）、`stats["waypoints"]`。
+2. `executor` 注入 `hooks["edge_link_waypoints_sink"] = edge_link.set_waypoints`；`SceneRunnerService` 新增 `edge_link_waypoints_sink` 参数/属性并透传 `BuiltinScenario`。
+3. `BuiltinScenario`：新增 `_publish_sil_waypoints(world)`（setup 末尾在 `_configure_ego_motion` 后调用；sink/spawn 为空即返回；sink 异常不阻断场景；日志 `sil_waypoints_ready` / `sil_waypoints_unavailable`）与 `_generate_lane_waypoints(world)`：`get_map().get_waypoint(spawn, project_to_road=True, lane_type=Driving)` 沿出生车道 `next(20m)` 逐点前进（每轮取**当前点**的 `next`，最多 8 点/24 次尝试），首点距出生位姿 >0.30m、相邻间距 ≥2m、车道朝向与 `spawn.yaw_deg` 夹角 >90° 时 WARN `sil_waypoints_heading_mismatch` 放弃（回退车端静态文件）。
+
+**B. 场景超时口径（`scene_runner/scene_runner_service.py`）**
+
+`_run_loop_body`：`sim_time = tick_count * delta_seconds` 提到循环顶部；主判据 `sim_time > timeout_seconds` → `FAILED("Timeout")`（日志 `Scene timeout (sim clock)…`）；墙钟硬上限 `wall_timeout_s = max(120.0, timeout_seconds * 4.0)` 仅兜底仿真时钟彻底不前进的极端卡死 → `FAILED("WallTimeout")`。
+
+**C. RTF 降载（`scene_runner/builtin_scenario.py`）**
+
+1. 新增 `_cap_bundle_to_edge_fps(bundle)`：`edge_link_fps` hook 存在时按 `min(型号剖面, 上行限频)` 用 `model_copy(update=...)` 收缩 rgb/depth/lidar/imu 蓝图出帧率（不改原 bundle），日志 `Sim sensor profile capped to EdgeLink uplink fps: …`；无变化原样返回。
+2. `_attach_sim_sensors` 在 `resolve_profiles` 后立即调用该收缩。
+3. `_attach_overview_camera`：真 SIL（`_edge_link_sink` 非空）且请求 fps > `_SIL_OVERVIEW_MAX_FPS=5.0` 时压到 5Hz（日志 `Overview camera fps capped for SIL`）。
+
+**D. 控制模式与诊断（`scene_runner/builtin_scenario.py`）**
+
+1. `_reapply_post_spawn_controls_once`：SIL（`_control_driver` 非空）分支在首 tick 后补一次幂等 `set_autopilot(False)`（日志 `ego_cmds` 带 `autopilot=off`），防 TM 丢弃 setup 期解除指令。
+2. `_warn_ego_speed_stuck`：`autopilot_running = False if self._control_driver is not None else self._has_autopilot(self._ego)`，消除真 CARLA 恒 True 假值。
+
+### 测试
+
+- 新增 `tests/test_v3124_sil_link_fix.py`（13 项）：`set_waypoints` 过滤/截断 32/boot `meta.waypoints`/stop 帧不带/stats；车道链生成（跳过近点与 <2m 间距、朝向异常放弃、无地图/无出生点返回空、沿当前点正确前进）；`_publish_sil_waypoints` 登记与 sink 异常容忍；`SceneRunnerService` 透传 `edge_link_waypoints_sink`；`_cap_bundle_to_edge_fps` 收缩/不改原 bundle/不放大；`_reapply_post_spawn_controls_once` SIL `set_autopilot(False)` 幂等；`overview` fps SIL 上限 5Hz / 非 SIL 保持；`_run_loop_body` 低 RTF 按仿真时钟 `Timeout`（不提前 WallTimeout）与墙钟兜底 `WallTimeout`。
+
+### 验证
+
+- 新增专项 `pytest tests/test_v3124_sil_link_fix.py -q`：**13 passed**。
+- 全量 `pytest tests -q`：**2104 passed**（V3.12.3 基线 2091 → 净增 13）；`flake8 src tests` 0 告警；`mypy src/hunter_sim`（strict）0 错误。
+- 契约对齐：HunterCore `scripts/verify_data_layer.py` **37 项**全过（V1.30.4 新增 `meta.waypoints` 可选字段，examples 自校验通过）。
+
+### 分发
+
+镜像 tag `hunter-sim:3.12.4`；`pyproject.toml` 版本 `3.12.4`。
+
+### 向后兼容与行为变化
+
+- **不新增/修改环境变量**；契约仅 boot 帧可选 `meta.waypoints`（旧车端忽略未知键）；`EDGE_LINK_ENABLED=false` 时与 V3.12.3 完全一致。
+- **真 SIL 航点**：boot 帧携带沿 ego 实际出生车道链生成的航点；车端 V0.5.4 落盘后 mapping cruise 沿车道起步（旧车端回退静态文件，车辆可能仍不动）。
+- **场景超时**：改按仿真时钟判定（低 RTF 不再提前 `Timeout`），墙钟硬上限仅兜底极端卡死。
+- **传感器出帧率**：真 SIL 下按 `min(剖面, EDGE_LINK 上行限频)` 出帧（上行等价、CARLA 负载大幅下降，RTF 回升）；非 SIL 不受影响。
+- **overview**：真 SIL 下帧率上限 5Hz（仅影响可视化主视区流畅度，不影响数据链路）。
+- **诊断**：`ego_speed_stuck` 的 `autopilot` 在 SIL 下实报 `False`。
+- **配套版本**：HunterEdge V0.5.4（boot 航点落盘 + 校验/回退）；HunterCore V1.30.4（`meta.waypoints` 契约字段）。
+
+### 文档同步明细
+
+- `pyproject.toml`：`version` 3.12.3 → **3.12.4**。
+- `README.md`：当前版本 → 3.12.4，补丁清单追加 V3.12.4 要点；契约说明补 V3.12.4（`meta.waypoints`）；门禁基线 → 2104 passed。
+- `user_manual.md`：版本头 → V3.12.4；§5.17 补 V3.12.4 口径表。
+- `deployment_and_operations.md`：版本头 → V3.12.4；真 SIL 排障速查表补 V3.12.4 行；新增 `### V3.12.3 → V3.12.4` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.4；补充预期补 V3.12.4 条目（`huntersim version` 预期 `3.12.4`）。
+- `.env.example`：本次无新增环境变量，保持不变。

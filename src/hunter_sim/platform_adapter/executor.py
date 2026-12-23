@@ -770,6 +770,8 @@ class SimulationExecutor:
                     hooks["edge_link_sink"] = edge_link.publish_sensor
                     # V3.12.3：各流上行限频表（采集回调早筛，超频帧不拷贝不入队）
                     hooks["edge_link_fps"] = edge_link.frame_fps_map
+                    # V3.12.4：场景 setup 生成的 SIL 航点登记（boot 帧 meta.waypoints）
+                    hooks["edge_link_waypoints_sink"] = edge_link.set_waypoints
                     # 平台契约用精简段（完整诊断走 viz 只读端点，不进 10Hz 上行报文）
                     hooks["edge_link_stats"] = edge_link.summary
 

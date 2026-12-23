@@ -59,6 +59,12 @@ V3.12.3（真 SIL 上行吞吐/积压修复）：
   突发误丢与旧步晚发；``ego_state`` 同规则并把限频丢弃计入 ``_rate_drops``；
 - 新增只读 ``frame_fps_map()`` 供场景回调做采集端早筛（超频帧不拷贝不入队）；
 - 生产者 ``max_block_ms`` 1000→250：tick 线程上行阻塞上限收敛，避免拖垮 tick 频率。
+
+V3.12.4（真 SIL 航点下发）：
+- 新增 ``set_waypoints()`` 与 boot 帧 ``meta.waypoints``：场景 setup 末尾按自车
+  实际出生车道链生成航点（CARLA 原始系 ``{x,y,z,yaw}``），随会话 boot 下发给
+  车端落盘，替代与出生位姿无关的静态 ``sil_waypoints_<map>.yaml``（车辆从散列
+  出生点斜插首个静态航点冲出路外卡死）。
 """
 
 from __future__ import annotations
@@ -119,6 +125,9 @@ _SIZE_DROP_LOG_INTERVAL_S = 10.0
 
 #: 首帧控制到达前的 boot 重发周期（秒）：车端晚加入也不会漏掉会话信令。
 _BOOT_RESEND_INTERVAL_S = 2.0
+
+#: V3.12.4：boot 帧航点上限（与 HunterCore schema meta.waypoints maxItems 对齐）。
+_SIL_WAYPOINTS_MAX = 32
 
 #: CARLA 固定步长（秒）初始值：仅作显式 step_id 缺失时的回退口径（V3.12.1 M3：
 #: 真实链路由场景显式传入 meta.step_id，回退按 step() 实际步长换算）。
@@ -216,6 +225,8 @@ class EdgeLinkRuntime:
         # V3.11.0：会话标定版本（场景/平台经 edge_config 下发，缺失为空串不启用校验）
         self._session_calib_version = str((edge_config or {}).get("calib_version") or "")
         self._seed = seed
+        # V3.12.4：沿自车出生车道链生成的 SIL 航点（boot 帧 meta.waypoints 下发）
+        self._waypoints: list[dict[str, float]] = []
         self._runner_provider = runner_provider
         self._producer_factory = producer_factory
         self._consumer_factory = consumer_factory
@@ -335,6 +346,48 @@ class EdgeLinkRuntime:
         except Exception as exc:  # noqa: BLE001  非法覆盖退回全局默认，不阻断装配
             logger.warning(f"EdgeLink 配置覆盖非法，退回默认：{exc}")
             return base
+
+    def set_waypoints(self, waypoints: Any) -> int:
+        """登记 SIL 航点，随会话 boot 帧 ``meta.waypoints`` 下发（V3.12.4）。
+
+        由场景 setup 末尾基于**实际 ego 出生位姿**沿行车道链生成（非地图
+        既定列表）：车端 ``gen_sil_waypoints.py`` 静态航点与仿真端按 scene_key
+        散列选出的出生点无关，mapping cruise 直线冲向首个航点会冲出路外卡死。
+
+        坐标保持仿真端 CARLA 原始系 ``{x, y, z, yaw}``（m/yaw 弧度，与
+        ``ego_state.pose`` 同口径），翻到 ROS 系由车端 codec 完成。
+
+        Args:
+            waypoints: 航点序列，每项 ``{"x","y","z","yaw"}``；非法项过滤。
+
+        Returns:
+            实际采纳的航点数（最多 ``_SIL_WAYPOINTS_MAX`` 个）。
+        """
+        cleaned: list[dict[str, float]] = []
+        if isinstance(waypoints, (list, tuple)):
+            for item in waypoints:
+                if not isinstance(item, dict):
+                    continue
+                x = _optional_float(item.get("x"))
+                y = _optional_float(item.get("y"))
+                yaw = _optional_float(item.get("yaw"))
+                z_raw = item.get("z", 0.0)
+                z = 0.0 if z_raw is None else _optional_float(z_raw)
+                if x is None or y is None or yaw is None or z is None:
+                    continue
+                cleaned.append(
+                    {
+                        "x": round(x, 2),
+                        "y": round(y, 2),
+                        "z": round(z, 2),
+                        "yaw": round(yaw, 4),
+                    }
+                )
+                if len(cleaned) >= _SIL_WAYPOINTS_MAX:
+                    break
+        with self._lock:
+            self._waypoints = cleaned
+        return len(cleaned)
 
     @property
     def enabled(self) -> bool:
@@ -1254,6 +1307,9 @@ class EdgeLinkRuntime:
             meta["initial_pose"] = self._read_ego_state()
             meta["streams"] = ["rgb", "depth", "lidar", "imu", "ego_state"]
             meta["watchdog_ms"] = self._edge_settings.watchdog_ms
+            # V3.12.4：沿自车出生车道链生成的 SIL 航点（CARLA 系；车端翻系落盘）
+            if self._waypoints:
+                meta["waypoints"] = [dict(point) for point in self._waypoints]
         seq = self._next_seq_locked("session")
         return {
             "stream": "session",
@@ -1674,6 +1730,7 @@ class EdgeLinkRuntime:
                 "run_id": self._run_id,
                 "calib_version": self._calib_version,
                 "seed": self._seed,
+                "waypoints": len(self._waypoints),
                 "control_sim_ts": self._last_control_sim_ts,
                 "control_step_id": self._last_control_step_id,
                 "sim_lag_timeout_ms": self._edge_settings.sim_lag_timeout_ms,
