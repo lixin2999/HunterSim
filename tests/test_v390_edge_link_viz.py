@@ -283,8 +283,9 @@ class TestLinkStats:
         link, _ = _make_link(_Clock(), monkeypatch)
         nominal = link.stats["sensor_nominal_fps"]
         assert set(nominal) == {"rgb", "depth", "lidar", "imu", "ego_state"}
-        assert nominal["rgb"] == 10.0
-        assert nominal["imu"] == 50.0
+        # V3.12.8：带宽保守档默认（rgb/lidar 5Hz、depth 2Hz、imu 30Hz、ego_state 20Hz）
+        assert nominal["rgb"] == 5.0
+        assert nominal["imu"] == 30.0
         assert nominal["ego_state"] == 20.0
 
     def test_nominal_fps_follows_settings_override(
@@ -298,7 +299,7 @@ class TestLinkStats:
     ) -> None:
         """回归：按标称 10Hz 馈送 10 帧必须全部上行（旧判据会丢掉约一半）。"""
         clock = _Clock()
-        link, producer = _make_link(clock, monkeypatch)
+        link, producer = _make_link(clock, monkeypatch, rgb_fps=10.0)
         for index in range(10):
             assert link.publish_sensor("rgb", index * 0.1, int(clock.now * 1e9), b"jpeg")
             clock.advance(0.1)
@@ -1475,7 +1476,7 @@ class TestConfigOverride:
         link, _producer, _consumer = _make_unstarted_link(
             _Clock(), monkeypatch, edge_config={"rgb_fps": "not-a-number"}
         )
-        assert link.stats["sensor_nominal_fps"]["rgb"] == 10.0
+        assert link.stats["sensor_nominal_fps"]["rgb"] == 5.0
 
     def test_empty_override_keeps_base(self, monkeypatch: pytest.MonkeyPatch) -> None:
         link, _producer, _consumer = _make_unstarted_link(

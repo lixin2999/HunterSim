@@ -186,10 +186,12 @@ _EGO_LANE_WHEELBASE_M = 2.9
 _EGO_LANE_MAX_STEER_RAD = 0.7
 #: 车道保持转向重算间隔（秒）：降低 get_waypoint RPC 频率，间隔内保持上次转向。
 _EGO_LANE_STEER_INTERVAL_S = 0.1
-#: V3.12.4：真 SIL 航点下发（boot 帧 meta.waypoints）——沿 ego 实际出生车道链
+#: V3.12.8：真 SIL 航点下发（boot 帧 meta.waypoints）——沿 ego 实际出生车道链
 #: ``next(step)`` 生成；步长/点数/间距约束对齐车端 gen_sil_waypoints.py。
-_SIL_WAYPOINT_STEP_M = 20.0
-_SIL_WAYPOINT_COUNT = 8
+#: 20m×8 会跨过弯道（车端远航点纯 P 控制持续过调蛇行、最终卡滞），
+#: 改为 4m×16（共 64m，受契约 meta.waypoints maxItems=32 约束）。
+_SIL_WAYPOINT_STEP_M = 4.0
+_SIL_WAYPOINT_COUNT = 16
 _SIL_WAYPOINT_MIN_GAP_M = 2.0
 _SIL_WAYPOINT_FIRST_CLEARANCE_M = 0.30
 _SIL_WAYPOINT_MAX_HEADING_DIFF_DEG = 90.0
@@ -447,6 +449,9 @@ class _SensorFrame:
     gyro: tuple[float, float, float] = (0.0, 0.0, 0.0)
     # V3.12.1（M3）：采集时刻的仿真步进序号（编码线程透传到 edge_link 上行）
     step_id: Optional[int] = None
+    # V3.12.8：采集时刻的场景时钟（秒，scene tick 时间）；上行信封 sim_ts 用它，
+    # 不再用 CARLA data.timestamp（后者在 frame/tick≠1 时与场景时钟错位）。
+    sim_time: Optional[float] = None
 
     def as_measurement(self) -> Any:
         """还原为 converter / ROS 桥可直接读取的轻量对象。"""
@@ -590,6 +595,9 @@ class BuiltinScenario(CustomScenarioBase):
         # V3.12.1（M3）：当前 tick 的权威步进序号（由 tick 按 (timestamp, delta) 派生，
         # 随传感器帧透传到 edge_link meta.step_id，不再由 edge_link 硬编码 50Hz 反推）
         self._step_id: Optional[int] = None
+        # V3.12.8：当前 tick 的场景时钟（秒）；传感帧上行信封 sim_ts 与早筛
+        # 统一使用场景时钟，CARLA data.timestamp 放入 meta.carla_ts。
+        self._edge_sim_time: Optional[float] = None
         self._edge_stale_frames: int = 0
         self._edge_last_linear_x: float = 0.0
         self._edge_last_angular_z: float = 0.0
@@ -622,6 +630,14 @@ class BuiltinScenario(CustomScenarioBase):
         self._ego_event_brake_hold_expired: bool = False
         # 已行驶里程积分（平台事件 traveled_distance 用）
         self._traveled_distance_m: float = 0.0
+        # V3.12.8：真 SIL 结果判定观测（只读统计，不改变控制输出）——航点路线
+        # 进度/偏道最大横向偏移/物理卡滑与低速卡滑告警次数
+        self._sil_route_points: list[tuple[float, float]] = []
+        self._sil_route_length_m: float = 0.0
+        self._sil_progress_m: float = 0.0
+        self._sil_lane_offset_max_m: float = 0.0
+        self._ego_phys_stuck_count: int = 0
+        self._speed_stuck_count: int = 0
         # 车类 prop（停放/事故/故障车）生成位置，boarding 行为据此选择目标
         self._parked_spawns: list[SpawnPoint] = []
         # 参与者 ID → 已生成 Actor / 实际出生点：可视化「参与者」面板与
@@ -831,6 +847,12 @@ class BuiltinScenario(CustomScenarioBase):
         self._overview_encoding = False
         self._deferred_logged_events.clear()
         self._traveled_distance_m = 0.0
+        self._sil_route_points = []
+        self._sil_route_length_m = 0.0
+        self._sil_progress_m = 0.0
+        self._sil_lane_offset_max_m = 0.0
+        self._ego_phys_stuck_count = 0
+        self._speed_stuck_count = 0
         self._parked_spawns.clear()
         self._actor_by_participant.clear()
         self._participant_spawns.clear()
@@ -980,6 +1002,11 @@ class BuiltinScenario(CustomScenarioBase):
         使可视化里自车与参与者真正按场景设置运动。行人由 AI 控制器导航。
         """
         self._reapply_post_spawn_controls_once()
+        # V3.12.8：广播本 tick 的场景时钟（传感器回调线程读它写信封 sim_ts）
+        try:
+            self._edge_sim_time = float(timestamp)
+        except (TypeError, ValueError):
+            pass
         if self._control_driver is not None:
             # V3.9.0 真 SIL：自车由车端 /cmd_vel 驱动，脚本确定性控制完全让位
             # V3.11.0：同步广播仿真时钟（timestamp = tick_count × 固定步长）
@@ -995,6 +1022,7 @@ class BuiltinScenario(CustomScenarioBase):
             self._apply_ego_manual_speed(delta_seconds)
         self._advance_scripted_walkers(delta_seconds)
         self._update_traveled_distance(delta_seconds)
+        self._update_sil_route_progress()
         self._warn_ego_speed_stuck()
         for controller in list(self._participant_controllers):
             try:
@@ -1196,10 +1224,16 @@ class BuiltinScenario(CustomScenarioBase):
             # 标准 CARLA 不带 vehicle.hunter_se 资产：回退到通用车辆，
             # 保证「未部署 HUNTER SE 蓝图」时 REST 场景闭环仍能跑通
             blueprint = self._fallback_vehicle_blueprint(library)
-            logger.info(
-                f"Ego blueprint '{ego_cfg.vehicle_blueprint}' unavailable, "
-                f"fallback to '{getattr(blueprint, 'id', blueprint)}': {exc}。"
-                "如需实车尺寸请安装 vehicle.hunter_se.* 蓝图（挂载仍按实际包围盒换算）"
+            # V3.12.8：显式降级策略（不是静默 INFO）：标准 CARLA 无 hunter_se 资产时
+            # 回退到通用车，运动学仍按 HUNTER SE 轴距/舵角换算（不改物理参数），
+            # 仅外观与包围盒不同；日志用 WARNING 让现场一眼看出资产缺失。
+            logger.warning(
+                "ego_blueprint_degraded: requested='%s' unavailable, fallback='%s'（显式降级："
+                "运动学仍按 HUNTER SE 参数换算，外观/尺寸与实车不同；如需一致请安装 "
+                "vehicle.hunter_se.* 蓝图）：%s",
+                ego_cfg.vehicle_blueprint,
+                getattr(blueprint, "id", blueprint),
+                exc,
             )
         actor: Any = None
         actual_spawn: Optional[SpawnPoint] = None
@@ -1433,6 +1467,19 @@ class BuiltinScenario(CustomScenarioBase):
         self._actor_by_participant[participant.participant_id] = actor
         self._participant_spawns[participant.participant_id] = actual
         self._log_participant_spawned(participant, actor, actual)
+        if is_pedestrian and (
+            participant.animal_kind or participant.object_kind in {"animal", "dog", "cat", "deer"}
+        ):
+            # V3.12.8：动物资产缺失的显式降级说明（映射层已记 animal_asset_missing）。
+            # CARLA 0.9.16 只有 walker 资产：外观/步态均为行人步行（非四足步态），
+            # 速度仍按场景下发值执行（dog 奔跑不被 1.4 m/s 步速封顶）。
+            logger.warning(
+                "participant_asset_degraded: id=%s animal_kind=%s → walker 外观/步行步态"
+                "（CARLA 0.9.16 无动物资产，速度=%.2f m/s）",
+                participant.participant_id,
+                participant.animal_kind or participant.object_kind,
+                float(participant.speed_ms),
+            )
 
         try:
             if is_prop:
@@ -1754,6 +1801,7 @@ class BuiltinScenario(CustomScenarioBase):
         """
         if self._edge_link_waypoints_sink is None or self._ego_spawn is None:
             return
+        spawn = self._ego_spawn
         waypoints = self._generate_lane_waypoints(world)
         if not waypoints:
             logger.warning(
@@ -1763,12 +1811,23 @@ class BuiltinScenario(CustomScenarioBase):
             )
             return
         self._sil_waypoints = waypoints
+        # V3.12.8：登记出生点→航点折线，逐 tick 投影计算路线进度（结果判定用）
+        self._sil_route_points = [(float(spawn.x), float(spawn.y))] + [
+            (float(w["x"]), float(w["y"])) for w in waypoints
+        ]
+        self._sil_route_length_m = sum(
+            math.hypot(
+                self._sil_route_points[i + 1][0] - self._sil_route_points[i][0],
+                self._sil_route_points[i + 1][1] - self._sil_route_points[i][1],
+            )
+            for i in range(len(self._sil_route_points) - 1)
+        )
+        self._sil_progress_m = 0.0
         try:
             accepted = self._edge_link_waypoints_sink(waypoints)
         except Exception as exc:  # noqa: BLE001  航点下发失败不阻断场景
             logger.warning(f"sil_waypoints_sink failed: {exc}")
             return
-        spawn = self._ego_spawn
         first = waypoints[0]
         last = waypoints[-1]
         logger.info(
@@ -2874,6 +2933,7 @@ class BuiltinScenario(CustomScenarioBase):
             ):
                 self._ego_phys_stuck_warned = True
                 self._ego_phys_stuck_latched_at_s = self.elapsed_seconds
+                self._ego_phys_stuck_count += 1
                 logger.warning(
                     "ego_physical_stuck_edge: throttle=%.2f steer=%.2f 却 actual=%.2f m/s "
                     "持续 >%.0fs（真 SIL 边控制路径不自动停油，仅诊断）nearest=%s"
@@ -2891,6 +2951,79 @@ class BuiltinScenario(CustomScenarioBase):
             self._ego_phys_stuck_since_s = 0.0
             self._ego_phys_stuck_warned = False
             self._ego_phys_stuck_latched_at_s = 0.0
+
+    def _update_sil_route_progress(self) -> None:
+        """V3.12.8：把自车位置投影到 SIL 航点折线，维护单调最大弧长进度（米）。
+
+        只读统计，不改变控制；投影失败（Mock/无位姿）静默跳过。
+        """
+        points = self._sil_route_points
+        if len(points) < 2 or self._ego is None:
+            return
+        try:
+            loc = self._ego.get_transform().location
+            x, y = float(loc.x), float(loc.y)
+        except Exception:  # noqa: BLE001  Mock/无位姿 Actor
+            return
+        best_s = 0.0
+        best_d2 = (x - points[0][0]) ** 2 + (y - points[0][1]) ** 2
+        cum = 0.0
+        for i in range(len(points) - 1):
+            ax, ay = points[i]
+            bx, by = points[i + 1]
+            dx, dy = bx - ax, by - ay
+            seg2 = dx * dx + dy * dy
+            if seg2 <= 1e-9:
+                continue
+            t = ((x - ax) * dx + (y - ay) * dy) / seg2
+            t = max(0.0, min(1.0, t))
+            px, py = ax + t * dx, ay + t * dy
+            dd = (x - px) ** 2 + (y - py) ** 2
+            if dd < best_d2:
+                best_d2 = dd
+                best_s = cum + t * math.sqrt(seg2)
+            cum += math.sqrt(seg2)
+        if best_s > self._sil_progress_m:
+            self._sil_progress_m = best_s
+
+    def sil_completion_snapshot(self) -> dict[str, Any]:
+        """V3.12.8：真 SIL 结果判定依据快照（只读，不持 CARLA 句柄）。
+
+        供评估引擎校验「是否沿航点推进 / 是否偏出车道 / 是否出现卡滑」，
+        替代「只要跑满时长就 succeeded」的旧口径。
+        """
+        total = len(self._sil_waypoints)
+        route_len = float(self._sil_route_length_m)
+        progress = min(float(self._sil_progress_m), route_len) if route_len > 0.0 else 0.0
+        final_dist: Optional[float] = None
+        if total and self._ego is not None:
+            try:
+                loc = self._ego.get_transform().location
+                last = self._sil_waypoints[-1]
+                final_dist = math.hypot(
+                    float(last["x"]) - float(loc.x), float(last["y"]) - float(loc.y)
+                )
+            except Exception:  # noqa: BLE001  Mock/无位姿 Actor
+                final_dist = None
+        completed_route = bool(
+            total
+            and route_len > 0.0
+            and (route_len - progress) <= _SIL_WAYPOINT_MIN_GAP_M
+        )
+        return {
+            "waypoint_total": total,
+            "route_length_m": round(route_len, 2),
+            "progress_m": round(progress, 2),
+            "progress_fraction": round(progress / route_len, 3) if route_len > 0.0 else None,
+            "final_waypoint_distance_m": (
+                round(final_dist, 2) if final_dist is not None else None
+            ),
+            "completed_route": completed_route,
+            "lane_offset_max_m": round(float(self._sil_lane_offset_max_m), 2),
+            "physical_stuck_events": int(self._ego_phys_stuck_count),
+            "speed_stuck_events": int(self._speed_stuck_count),
+            "traveled_distance_m": round(float(self._traveled_distance_m), 2),
+        }
 
     def _edge_twist_to_control(
         self, linear_x: float, angular_z: float, current: float
@@ -2912,8 +3045,9 @@ class BuiltinScenario(CustomScenarioBase):
         sil_bridge 把 CARLA 位姿按 ROS 系转换（y/yaw 取反）后再喂给 HunterEdge，
         使车端 ``ω = v·tan(δ)/L``（auto_mission 建图遥控桥同式）算出的指令语义一致。
         轴距用 CARLA 自车的 ``_EGO_LANE_WHEELBASE_M``（决定仿真中实际横摆响应），
-        而非车端 HUNTER-SE 的 0.46m；车端 R_min=1.9m 的曲率钳制会让大 ω 指令在此
-        被限幅，属预期的保真度折中。
+        而非车端 HUNTER-SE 的 0.46m。仿真物理极限横摆率 ``v·tan(0.7)/2.9 ≈ 0.29·v``
+        （最小转弯半径 ≈3.44m）；车端 SIL 巡航参数已保守化为 ``R_min=4.0m``、
+        ``max_yaw_rate=0.35``，正常纠偏指令不再落到满舵饱和区（V3.12.8）。
         """
         # 挡位滞回：指令越过阈值才切换，零点附近保持当前挡
         if linear_x < -_EDGE_REVERSE_SWITCH_MS:
@@ -3111,6 +3245,7 @@ class BuiltinScenario(CustomScenarioBase):
         if self._slow_warned_at_s and now - self._slow_warned_at_s < 15.0:
             return
         self._slow_warned_at_s = now
+        self._speed_stuck_count += 1
         try:
             ctrl = self._ego.get_control()
             throttle = round(float(getattr(ctrl, "throttle", 0.0)), 2)
@@ -3254,6 +3389,9 @@ class BuiltinScenario(CustomScenarioBase):
         lateral = self._lane_center_offset()
         if lateral is not None:
             sample["lateral_error_m"] = lateral
+            # V3.12.8：记录全程最大偏道距离（结果判定依据）
+            if lateral > self._sil_lane_offset_max_m:
+                self._sil_lane_offset_max_m = lateral
         control = self._ego_control_readback()
         if control is not None:
             sample["throttle"], sample["brake"], sample["steer"] = control
@@ -4234,7 +4372,12 @@ class BuiltinScenario(CustomScenarioBase):
                 self._frame_drops[stream] = self._frame_drops.get(stream, 0) + 1
                 return
         try:
-            frame = _frame_of(stream, data, step_id=self._step_id)
+            frame = _frame_of(
+                stream,
+                data,
+                step_id=self._step_id,
+                sim_time=self._edge_sim_time,
+            )
         except Exception as exc:  # noqa: BLE001  单帧抽取异常不得冒泡到 CARLA
             self._warn_frame_error("extract", stream, exc)
             return
@@ -4278,8 +4421,11 @@ class BuiltinScenario(CustomScenarioBase):
         fps = self._edge_frame_fps(stream)
         if fps <= 0.0:
             return True
+        # V3.12.8：优先用 scene tick 时钟（与上行信封 sim_ts 同源）；无 tick 广播
+        # （单测直接调用 / 非 SIL）时回退 data.timestamp。
+        gate_ts = self._edge_sim_time
         try:
-            ts = float(getattr(data, "timestamp", 0.0) or 0.0)
+            ts = float(gate_ts if gate_ts is not None else (getattr(data, "timestamp", 0.0) or 0.0))
         except (TypeError, ValueError):
             ts = 0.0
         if ts <= 0.0:
@@ -4318,7 +4464,10 @@ class BuiltinScenario(CustomScenarioBase):
                 continue
             try:
                 self._dispatch_sensor_data(
-                    frame.stream, frame.as_measurement(), step_id=frame.step_id
+                    frame.stream,
+                    frame.as_measurement(),
+                    step_id=frame.step_id,
+                    sim_time=frame.sim_time,
                 )
             except Exception as exc:  # noqa: BLE001  单帧异常不得中断编码线程
                 self._warn_frame_error("dispatch", frame.stream, exc)
@@ -4424,7 +4573,10 @@ class BuiltinScenario(CustomScenarioBase):
             started = time.perf_counter()
             try:
                 self._dispatch_sensor_data(
-                    frame.stream, frame.as_measurement(), step_id=frame.step_id
+                    frame.stream,
+                    frame.as_measurement(),
+                    step_id=frame.step_id,
+                    sim_time=frame.sim_time,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._warn_frame_error("overview", frame.stream, exc)
@@ -4522,7 +4674,8 @@ class BuiltinScenario(CustomScenarioBase):
         suffix = f" (+{suppressed} suppressed)" if suppressed else ""
         logger.warning(
             "Overview encode slow: %.0f ms/frame (> %.0f ms budget), "
-            "main view may stutter%s",
+            "main view may stutter%s（单帧编码耗时与帧间隔无关：1080p JPEG 软编码 "
+            "CPU 瓶颈，已启用自适应降质/限频至 5Hz）",
             cost_s * 1000.0,
             _OVERVIEW_SLOW_ENCODE_S * 1000.0,
             suffix,
@@ -4569,7 +4722,11 @@ class BuiltinScenario(CustomScenarioBase):
         logger.warning(f"Sensor frame {stage} failed ({stream}): {exc}{suffix}")
 
     def _dispatch_sensor_data(
-        self, stream: str, data: Any, step_id: Optional[int] = None
+        self,
+        stream: str,
+        data: Any,
+        step_id: Optional[int] = None,
+        sim_time: Optional[float] = None,
     ) -> None:
         """实际分发逻辑（拆分便于单测直接调用）。
 
@@ -4577,8 +4734,12 @@ class BuiltinScenario(CustomScenarioBase):
         滑窗/面板仿真时刻列）；mcap 的 ``log_time_ns`` 改用墙钟 epoch ns，
         离线 bag 工具才能按真实时间轴回放；仿真经过秒另存消息 meta。
         V3.12.1（M3）：``step_id`` 透传到 edge_link 上行信封 meta.step_id。
+        V3.12.8：``sim_time`` 为采集时刻的 scene tick 时钟——上行信封 sim_ts
+        改用它（无则回退 ``ts``，兼容旧调用/单测）；CARLA ``ts`` 写入
+        ``meta.carla_ts`` 保留溯源，避免两套时钟混用导致车端时钟错位。
         """
         ts = float(getattr(data, "timestamp", 0.0)) or time.time()
+        edge_sim_ts = float(sim_time) if sim_time is not None else ts
         wall_ts = time.time()
         log_time_ns = int(wall_ts * 1e9)
         frame_id = _FRAME_IDS.get(stream, stream)
@@ -4646,7 +4807,7 @@ class BuiltinScenario(CustomScenarioBase):
             self._publish_ros("rgb", data)
             self._feed_edge_link(
                 stream,
-                ts,
+                edge_sim_ts,
                 log_time_ns,
                 encoded.payload,
                 {
@@ -4655,6 +4816,7 @@ class BuiltinScenario(CustomScenarioBase):
                     "width": encoded.width,
                     "height": encoded.height,
                     "frame_id": frame_id,
+                    "carla_ts": ts,
                 },
                 step_id=step_id,
             )
@@ -4694,7 +4856,7 @@ class BuiltinScenario(CustomScenarioBase):
             self._publish_ros("depth", data)
             self._feed_edge_link(
                 stream,
-                ts,
+                edge_sim_ts,
                 log_time_ns,
                 meters,
                 {
@@ -4702,6 +4864,7 @@ class BuiltinScenario(CustomScenarioBase):
                     "width": width,
                     "height": height,
                     "frame_id": frame_id,
+                    "carla_ts": ts,
                 },
                 step_id=step_id,
             )
@@ -4721,7 +4884,7 @@ class BuiltinScenario(CustomScenarioBase):
             self._publish_ros("lidar", data)
             self._feed_edge_link(
                 stream,
-                ts,
+                edge_sim_ts,
                 log_time_ns,
                 payload,
                 {
@@ -4729,6 +4892,7 @@ class BuiltinScenario(CustomScenarioBase):
                     "point_bytes": _LIDAR_POINT_BYTES,
                     "encoding": "xyzI",
                     "frame_id": frame_id,
+                    "carla_ts": ts,
                 },
                 step_id=step_id,
             )
@@ -4751,10 +4915,10 @@ class BuiltinScenario(CustomScenarioBase):
             self._publish_ros("imu", data)
             self._feed_edge_link(
                 stream,
-                ts,
+                edge_sim_ts,
                 log_time_ns,
                 json.dumps({"accel": list(accel), "gyro": list(gyro)}).encode("utf-8"),
-                {"encoding": "json", "frame_id": frame_id},
+                {"encoding": "json", "frame_id": frame_id, "carla_ts": ts},
                 step_id=step_id,
             )
 
@@ -4958,7 +5122,10 @@ class BuiltinScenario(CustomScenarioBase):
 
 
 def _frame_of(
-    stream: str, data: Any, step_id: Optional[int] = None
+    stream: str,
+    data: Any,
+    step_id: Optional[int] = None,
+    sim_time: Optional[float] = None,
 ) -> _SensorFrame:
     """把 CARLA 测量对象抽取为可跨线程的不可变载荷（数据在此一次性拷贝）。
 
@@ -4966,6 +5133,7 @@ def _frame_of(
         stream: 流名（``rgb`` / ``depth`` / ``lidar`` / ``imu`` / ``overview``）。
         data: CARLA 传感器测量对象（或单测桩）。
         step_id: 采集时刻的仿真步进序号（V3.12.1 M3，可缺省）。
+        sim_time: 采集时刻的场景时钟（V3.12.8，可缺省）。
 
     Returns:
         仅含基本类型的帧载荷。
@@ -4974,11 +5142,19 @@ def _frame_of(
     if stream in (STREAM_RGB, STREAM_DEPTH, STREAM_OVERVIEW):
         raw, width, height = BuiltinScenario._raw_image(data)
         return _SensorFrame(
-            stream=stream, ts=ts, payload=raw, width=width, height=height, step_id=step_id
+            stream=stream,
+            ts=ts,
+            payload=raw,
+            width=width,
+            height=height,
+            step_id=step_id,
+            sim_time=sim_time,
         )
     if stream == "lidar":
         points = _measurement_bytes(data)
-        return _SensorFrame(stream=stream, ts=ts, payload=points, step_id=step_id)
+        return _SensorFrame(
+            stream=stream, ts=ts, payload=points, step_id=step_id, sim_time=sim_time
+        )
     if stream == "imu":
         return _SensorFrame(
             stream=stream,
@@ -4986,8 +5162,9 @@ def _frame_of(
             accel=_vec3(getattr(data, "accelerometer", None)),
             gyro=_vec3(getattr(data, "gyroscope", None)),
             step_id=step_id,
+            sim_time=sim_time,
         )
-    return _SensorFrame(stream=stream, ts=ts, step_id=step_id)
+    return _SensorFrame(stream=stream, ts=ts, step_id=step_id, sim_time=sim_time)
 
 
 def _measurement_bytes(data: Any) -> bytes:

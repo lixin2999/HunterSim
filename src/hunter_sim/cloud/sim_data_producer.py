@@ -60,6 +60,11 @@ _MAX_BUFFER = 2000
 #: 记录超限丢弃告警的节流窗口（秒）：10Hz 上行遇到超限不节流会刷爆日志。
 _RECORD_DROP_LOG_INTERVAL_S = 10.0
 
+#: send 失败告警的节流窗口（秒）：V3.12.8 修复——旧版每条失败都打 WARNING，
+#: broker 异常/超时时会把日志刷爆；改为首条必报 + 每 10s 汇总被抑制条数，
+#: 同时维护 send_errors/async_errors 计数供面板展示（失败数永不可见的问题）。
+_SEND_ERROR_LOG_INTERVAL_S = 10.0
+
 # 生产者工厂注入点（单测用桩替换，避免依赖真实 kafka-python）
 ProducerFactory = Callable[[CloudSettings, str], Any]
 
@@ -92,6 +97,12 @@ class SimDataProducer:
         self._lock = threading.Lock()
         self._seq = 0
         self._last_record_drop_log_ts = 0.0
+        # V3.12.8：失败计数与告警节流状态（stats() 供面板展示）
+        self._send_errors = 0
+        self._async_errors = 0
+        self._buffer_dropped = 0
+        self._last_send_error_log_ts = 0.0
+        self._send_error_suppressed = 0
 
     # ── 生命周期 ──────────────────────────────────────────────────────────
 
@@ -198,6 +209,23 @@ class SimDataProducer:
         """当前待重投缓冲消息数。"""
         with self._lock:
             return len(self._buffer)
+
+    def stats(self) -> dict[str, Any]:
+        """上行失败计数快照（V3.12.8，供面板 /viz/api/status 展示）。
+
+        列出每个失败面而不是只留日志：``send_errors``（同步失败）、
+        ``async_errors``（异步投递失败）、``buffer_dropped``（缓冲溢出丢弃）
+        只要非 0，面板即能看到上行链路曾经失败过。
+        """
+        return {
+            "sim_id": self._sim_id,
+            "available": bool(self._available),
+            "topic": self.sensor_data_topic,
+            "send_errors": int(self._send_errors),
+            "async_errors": int(self._async_errors),
+            "buffer_dropped": int(self._buffer_dropped),
+            "buffer_size": self.buffered_count,
+        }
 
     # ── 序号 ───────────────────────────────────────────────────────────────
 
@@ -373,10 +401,8 @@ class SimDataProducer:
             future = self._producer.send(topic, key=key, value=value)
         except Exception as exc:  # noqa: BLE001  序列化/缓冲满等同步异常
             SIM_DATA_PRODUCER_ERRORS_TOTAL.labels(sim_id=self._sim_id, op="send").inc()
-            logger.warning(
-                f"SimDataProducer[{self._sim_id}] send 失败（topic={topic}），入缓冲："
-                f"{type(exc).__name__}: {exc}"
-            )
+            self._send_errors += 1
+            self._warn_send_error_throttled("send ", topic, exc)
             self._buffer_message(topic, key, value)
             return False
         add_errback = getattr(future, "add_errback", None)
@@ -397,13 +423,32 @@ class SimDataProducer:
             f"本侧上限，或缩减消息内容（事件 data / topics 列表等）"
         )
 
+    def _warn_send_error_throttled(
+        self, kind: str, topic: str, exc: BaseException
+    ) -> None:
+        """send 失败告警（V3.12.8：首条必报，其后 10s 汇总一次被抑制条数）。"""
+        now = time.time()
+        if now - self._last_send_error_log_ts >= _SEND_ERROR_LOG_INTERVAL_S:
+            suppressed = self._send_error_suppressed
+            self._send_error_suppressed = 0
+            self._last_send_error_log_ts = now
+            suffix = (
+                f"（近 {_SEND_ERROR_LOG_INTERVAL_S:.0f}s 另抑制 {suppressed} 条）"
+                if suppressed
+                else ""
+            )
+            logger.warning(
+                f"SimDataProducer[{self._sim_id}] {kind}失败（topic={topic}），入缓冲："
+                f"{type(exc).__name__}: {exc}{suffix}"
+            )
+        else:
+            self._send_error_suppressed += 1
+
     def _on_send_error(self, exc: BaseException, topic: str, key: bytes, value: bytes) -> None:
         """Kafka 异步投递失败回调：记 WARN + 指标，重入缓冲待 flush 重投。"""
         SIM_DATA_PRODUCER_ERRORS_TOTAL.labels(sim_id=self._sim_id, op="async").inc()
-        logger.warning(
-            f"SimDataProducer[{self._sim_id}] 异步投递失败（topic={topic}），"
-            f"入缓冲重投：{type(exc).__name__}: {exc}"
-        )
+        self._async_errors += 1
+        self._warn_send_error_throttled("异步投递", topic, exc)
         self._buffer_message(topic, key, value)
 
     def _buffer_message(self, topic: str, key: bytes, value: bytes) -> None:
@@ -414,6 +459,7 @@ class SimDataProducer:
             SIM_DATA_BUFFER_SIZE.labels(sim_id=self._sim_id).set(len(self._buffer))
         if overflow:
             SIM_DATA_DROPPED_TOTAL.labels(sim_id=self._sim_id, reason="buffer_overflow").inc()
+            self._buffer_dropped += 1
             logger.warning(
                 f"SimDataProducer[{self._sim_id}] 重投缓冲已满（{_MAX_BUFFER}），"
                 "丢弃最旧消息"
@@ -432,7 +478,9 @@ class SimDataProducer:
                 SIM_DATA_BUFFER_SIZE.labels(sim_id=self._sim_id).set(len(self._buffer))
             try:
                 future = self._producer.send(topic, key=key, value=value)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                self._send_errors += 1
+                self._warn_send_error_throttled("缓冲重投 ", topic, exc)
                 with self._lock:
                     self._buffer.appendleft((topic, key, value))
                 break

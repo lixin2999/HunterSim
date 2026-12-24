@@ -452,11 +452,12 @@ class EdgeLinkSettings(BaseSettings):
             "GroupAuthorization failed）。仅显式写入 {sim_id} 模板时才按实例渲染"
         ),
     )
-    # ── 各流上行限频（带宽默认档：rgb/depth/lidar 10Hz、imu 50Hz、ego_state 20Hz）──
-    rgb_fps: float = Field(10.0, gt=0.0, le=60.0, description="rgb(JPEG) 上行帧率上限")
-    depth_fps: float = Field(10.0, gt=0.0, le=60.0, description="depth(32FC1) 上行帧率上限")
-    lidar_fps: float = Field(10.0, gt=0.0, le=60.0, description="lidar(XYZ float32) 上行频率上限")
-    imu_fps: float = Field(50.0, gt=0.0, le=200.0, description="imu 上行频率上限")
+    # ── 各流上行限频（V3.12.8 带宽保守档：rgb/lidar 5Hz、depth 2Hz、imu 30Hz、
+    #    ego_state 20Hz；编码线程单线程串行，10Hz 全分辨率 depth 会积压并拖垮闭环）──
+    rgb_fps: float = Field(5.0, gt=0.0, le=60.0, description="rgb(JPEG) 上行帧率上限")
+    depth_fps: float = Field(2.0, gt=0.0, le=60.0, description="depth(32FC1) 上行帧率上限")
+    lidar_fps: float = Field(5.0, gt=0.0, le=60.0, description="lidar(XYZ float32) 上行频率上限")
+    imu_fps: float = Field(30.0, gt=0.0, le=200.0, description="imu 上行频率上限")
     ego_state_fps: float = Field(
         20.0, gt=0.0, le=100.0, description="ego_state(速度/横摆/位姿) 上行频率上限"
     )

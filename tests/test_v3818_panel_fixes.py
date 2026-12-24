@@ -557,7 +557,9 @@ class TestTerminalSnapshot:
                 if final is not None and final.status in TERMINAL:
                     break
                 time.sleep(0.02)
-            assert final is not None and final.status == "succeeded"
+            # V3.12.8：桩运行器自带 collision 事件 → 评估不通过，终态随评估结论
+            # 落 failed（不再恒为 succeeded）；本用例只验证终态快照在 release 后可读。
+            assert final is not None and final.status == "failed"
             # 终态落库与 finally 收尾（快照落库 → plane.release）存在时间窗，
             # 必须轮询等待 release 完成（快照先于 release，release 后快照必已可读）
             release_deadline = time.time() + 5.0

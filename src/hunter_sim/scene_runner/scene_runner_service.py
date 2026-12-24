@@ -223,6 +223,9 @@ class SceneRunnerService:
         # V3.11.0 仿真时钟缓存（tick 线程写入，executor 进度落库/评估对齐读取）
         self._sim_time: float = 0.0
         self._step_id: int = 0
+        # V3.12.8：CARLA world frame 推进诊断（frame/tick≠1 告警限频，报告 §6.2-6）
+        self._last_world_frame: Optional[int] = None
+        self._world_frame_warn_at: float = 0.0
 
     @property
     def sim_clock(self) -> tuple[float, int]:
@@ -402,6 +405,23 @@ class SceneRunnerService:
             if isinstance(snapshot, dict):
                 return snapshot
         return {}
+
+    @property
+    def sil_completion_snapshot(self) -> dict[str, Any]:
+        """V3.12.8：真 SIL 结果判定依据快照（航点进度/偏道/卡滑）。
+
+        透传 ``BuiltinScenario.sil_completion_snapshot``；自定义场景未提供或
+        场景未装载时返回空 dict（评估不启用 SIL 完成度判据）。
+        """
+        getter = getattr(self._scenario, "sil_completion_snapshot", None)
+        if not callable(getter):
+            return {}
+        try:
+            snapshot = getter()
+        except Exception as exc:  # noqa: BLE001  快照失败不阻断评估
+            logger.debug(f"sil_completion_snapshot failed: {exc}")
+            return {}
+        return snapshot if isinstance(snapshot, dict) else {}
 
     def load_scene(
         self,
@@ -788,6 +808,8 @@ class SceneRunnerService:
         # 新场景重置加速度估计器，避免沿用上场景末的速度历史造成首帧假尖峰。
         self._accel_prev_fwd = None
         self._accel_ema = 0.0
+        self._last_world_frame = None
+        self._world_frame_warn_at = 0.0
         # V3.12.4：场景超时改仿真时钟主判据（与 duration 同源 sim_time = tick×0.02）。
         # 旧版用墙钟 timeout_seconds：RTF 0.29 时 655.8s 墙钟只推进到 sim 190.1s
         # （duration 218.6 未达）就被误判 FAILED("Timeout")。墙钟硬上限仅兜底
@@ -873,6 +895,8 @@ class SceneRunnerService:
 
                 # 推进仿真
                 self._world.tick()
+                # V3.12.8：每 tick 核对 CARLA world frame 是否 1:1 前进（诊断外部 tick 源）
+                self._check_world_frame_advance(tick_count)
                 # 推进天气渐变过渡（文档 §3.4.1：每 tick 推进一步）
                 self._weather_manager.update_transition()
                 tick_count += 1
@@ -931,6 +955,38 @@ class SceneRunnerService:
             sleep_time = max(0.0, delta_seconds - elapsed)
             if sleep_time > 0:
                 time.sleep(sleep_time)
+
+    def _check_world_frame_advance(self, tick_count: int) -> None:
+        """核对 CARLA ``world.tick()`` 是否 1:1 推进（V3.12.8，报告 §6.2-6）。
+
+        ``frame/tick=2`` 会使 CARLA 帧与场景时钟错位（上行信封已改用 scene 时钟，
+        但外部诊断脚本仍按 CARLA frame 折算时间轴）。若帧差 ≠ 1 说明存在其它
+        tick 源（残留客户端/TM 异步/非同步模式），节点日志限频 30s 提醒一次。
+        读快照失败（Mock/已销毁世界）静默忽略，不影响仿真。
+        """
+        try:
+            snapshot = self._world.get_snapshot()
+            frame = int(snapshot.frame)
+        except Exception:  # noqa: BLE001  Mock/已销毁世界无快照接口
+            return
+        prev = self._last_world_frame
+        self._last_world_frame = frame
+        if prev is None:
+            return
+        delta = frame - prev
+        if delta == 1:
+            return
+        now = time.monotonic()
+        if self._world_frame_warn_at > 0.0 and now - self._world_frame_warn_at < 30.0:
+            return
+        self._world_frame_warn_at = now
+        logger.warning(
+            "CARLA world frame advanced by %d per tick (tick=%d frame=%d)："
+            "存在其它 tick 源或非同步模式（frame/tick≠1 会使 CARLA 帧时间 2×/停滞）",
+            delta,
+            tick_count,
+            frame,
+        )
 
     def _restore_async(self) -> None:
         """把世界与 Traffic Manager 恢复为异步模式（幂等、失败不抛）。

@@ -107,3 +107,6 @@ docker-compose.override.yml
 *.mp4
 captures/
 recordings/
+
+# 脚本文件夹
+scripts

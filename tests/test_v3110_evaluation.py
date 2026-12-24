@@ -631,8 +631,13 @@ class TestExecutorEvaluationFeed:
         self, test_settings: HunterSimSettings, tmp_path: Path
     ) -> None:
         final = _run_executor(test_settings, tmp_path)
-        assert final.status == "succeeded"
+        # V3.12.8：评估不通过（TTC 2.5 < 3.0 目标值）时终态落 failed，不再恒为
+        # succeeded；三组指标仍须完整透传。
+        assert final.status == "failed"
+        assert final.message is not None and final.message.startswith("evaluation FAILED")
         assert final.result is not None
+        assert final.result["success"] is False
+        assert final.result["verdict"] == "FAILED"
         evaluation = final.result["evaluation"]
         rules = evaluation["safety_rules"]
         assert rules["min_ttc_s"] == pytest.approx(2.5)
@@ -649,8 +654,10 @@ class TestExecutorEvaluationFeed:
         final = _run_executor(
             test_settings, tmp_path, criteria={"min_thw_s": 1.0}
         )
-        # THW 0.8 < 1.0 → 评估不通过；实例仍正常完成（succeeded），success=False
-        assert final.status == "succeeded"
+        # V3.12.8：THW 0.8 < 1.0 → 评估不通过；终态随评估结论落 failed
+        # （不再只凭 elapsed≥duration 判 succeeded），并带 success=False/原因摘要。
+        assert final.status == "failed"
+        assert final.message is not None and final.message.startswith("evaluation FAILED")
         assert final.result is not None
         assert final.result["success"] is False
         assert final.result["success_criteria_result"]["min_thw_ok"] is False

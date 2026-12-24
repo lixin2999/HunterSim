@@ -25,6 +25,7 @@ from prometheus_client import Gauge, generate_latest
 from hunter_sim.common.metrics import SERVICE_START_TIME
 from hunter_sim.common.models import HunterSimSettings
 from hunter_sim.common.utils import get_logger
+from hunter_sim.common.version import app_version
 
 logger = get_logger(__name__)
 
@@ -38,13 +39,8 @@ PROBE_UPSTREAM_REACHABLE = Gauge(
 
 
 def _resolve_app_version() -> str:
-    """读取已安装包版本（未安装时返回 ``unknown``，不抛）。"""
-    try:
-        from importlib.metadata import version as _pkg_version  # noqa: PLC0415
-
-        return _pkg_version("hunter-sim")
-    except Exception:  # noqa: BLE001  源码直跑/未安装时降级
-        return "unknown"
+    """应用版本（V3.12.8：与可视化面板同源，源码树 pyproject 优先）。"""
+    return app_version()
 
 
 def _fetch_upstream(

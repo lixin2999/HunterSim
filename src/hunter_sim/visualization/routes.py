@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from importlib.metadata import version
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional, cast
 
@@ -27,6 +26,7 @@ from fastapi.responses import HTMLResponse, Response, StreamingResponse
 
 from hunter_sim.common.models import HunterSimSettings, VizSettings
 from hunter_sim.common.utils import get_logger
+from hunter_sim.common.version import app_version
 from hunter_sim.platform_adapter.models import ACTIVE_STATUSES
 from hunter_sim.sensor_sim.frame_hub import KNOWN_STREAMS, STREAM_OVERVIEW, STREAM_RGB
 from hunter_sim.visualization.logbus import LogBus, LogRecord, normalize_level
@@ -132,7 +132,19 @@ def register_viz_routes(app: FastAPI) -> None:
             "instances": {"total": 0, "active": 0},
             "active_instance": None,
             "carla": {"endpoint": "", "connected": None},
-            "platform": {"enabled": False, "gateway_url": "", "kafka_bootstrap": ""},
+            "platform": {
+                "enabled": False,
+                "gateway_url": "",
+                "kafka_bootstrap": "",
+                # V3.12.8：仿真数据上行失败计数零值骨架（面板字段形状稳定）
+                "sim_data": {
+                    "enabled": False,
+                    "send_errors": 0,
+                    "async_errors": 0,
+                    "buffer_dropped": 0,
+                    "buffer_size": 0,
+                },
+            },
             "sensor": {"attached": False, "counts": {}, "streams": {}},
             "stream": {"clients": 0, "limit": 0, "fps": 0.0},
             "ros": {"enabled": False, "topics": {}, "mappings": []},
@@ -449,11 +461,8 @@ def _sse(record: LogRecord) -> bytes:
 
 
 def _version_text() -> str:
-    """包版本（源码直跑无元数据时降级）。"""
-    try:
-        return version("hunter-sim")
-    except Exception:  # noqa: BLE001
-        return "0.0.0+unknown"
+    """应用版本（V3.12.8：以源码树 pyproject.toml 为准，避免陈旧安装元数据）。"""
+    return app_version()
 
 
 __all__ = ["ASSETS", "ASSETS_DIR", "register_viz_routes", "viz_url"]

@@ -953,7 +953,8 @@ def _actor_type(
         if animal_kind or object_kind in _ANIMAL_KINDS:
             report.warn(
                 "animal_asset_missing",
-                f"object_kind={object_kind or animal_kind}",
+                f"object_kind={object_kind or animal_kind}（CARLA 0.9.16 无动物资产，"
+                "已显式降级为 walker 外观 + 行人步行步态，速度按行人范围夹取）",
                 participant_id=actor_id,
             )
             # CARLA 0.9.16 无动物资产：白名单外观 + 报告标注

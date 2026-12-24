@@ -548,6 +548,45 @@ class SimulationExecutor:
         stats["control"] = self.control_diagnostics(instance_id)
         return stats
 
+    def sim_data_status(self, instance_id: str) -> dict[str, Any]:
+        """平台数据上行（SimDataProducer）失败计数快照（V3.12.8）。
+
+        V3.12.8 真 SIL 现场发现 broker/生产者异常时失败只进日志、面板不可见。
+        「上行错误」行目前在 EdgeLink 卡片只能看到 edge_sensor 通道，这里补上
+        sim_status/telemetry/metrics 通道（sensor_data Topic）的同步/异步失败
+        与缓冲丢弃计数，保证失败至少在面板可见一次。
+        """
+        fallback: dict[str, Any] = {
+            "enabled": False,
+            "send_errors": 0,
+            "async_errors": 0,
+            "buffer_dropped": 0,
+            "buffer_size": 0,
+        }
+        with self._lock:
+            context = self._contexts.get(instance_id)
+        sim_id = getattr(context.record, "sim_id", "") if context is not None else ""
+        producer = (
+            self._plane.producer_for_sim_id(sim_id)
+            if sim_id and hasattr(self._plane, "producer_for_sim_id")
+            else None
+        )
+        if producer is None:
+            return fallback
+        getter = getattr(producer, "stats", None)
+        if not callable(getter):
+            return fallback
+        try:
+            raw = getter()
+        except Exception:  # noqa: BLE001  只读视图不得因瞬时异常 500
+            return fallback
+        if not isinstance(raw, dict):
+            return fallback
+        stats = dict(raw)
+        # producer.stats() 不带 enabled 字段：有 producer 即视为已接入
+        stats.setdefault("enabled", True)
+        return stats
+
     def _interrupt(self, instance_id: str, reason: str) -> None:
         """登记中断原因并停止当前运行器（不持锁调用 CARLA）。"""
         with self._lock:
@@ -961,13 +1000,33 @@ class SimulationExecutor:
         artifacts = self._write_artifacts(context, evaluation)
         # V3.11.0：自包含回放包（manifest + 时钟日志，随 artifacts 上传与回传引用）
         artifacts.extend(self._write_replay_bundle(context, evaluation.to_dict()))
+        passed = bool(evaluation.passed)
+        # V3.12.8：终态不再恒为 succeeded——FAILED/INVALID 落为 failed 并输出原因
+        # （不再只凭 elapsed≥duration 就判 succeeded；SIL 完成度/安全/数据质量
+        # 任一不达标均落 failed 并带 reasons，便于平台与面板直接定位）。
+        failure_reasons: list[str] = []
+        if not passed:
+            if evaluation.verdict == "INVALID":
+                failure_reasons = list(evaluation.invalid_reasons)
+            else:
+                sil_reasons = evaluation.success_criteria.get("sil_completion_reasons")
+                if isinstance(sil_reasons, list):
+                    failure_reasons = [str(item) for item in sil_reasons]
+        message = (
+            None
+            if passed
+            else f"evaluation {evaluation.verdict}: "
+            + (",".join(failure_reasons) if failure_reasons else "criteria_failed")
+        )
         result = {
-            "success": bool(evaluation.passed),
+            "success": passed,
             "success_criteria_result": evaluation.success_criteria,
             "evaluation": evaluation.to_dict(),
             # V3.12.0：三态判定与 INVALID 原因（PASSED/FAILED/INVALID）
             "verdict": evaluation.verdict,
             "invalid_reasons": list(evaluation.invalid_reasons),
+            # V3.12.8：失败原因摘要（INVALID 为无效原因，FAILED 为 SIL 完成度原因）
+            "failure_reasons": failure_reasons,
             "artifacts": [artifact.to_public() for artifact in artifacts],
             "replay_manifest": next(
                 (
@@ -980,9 +1039,9 @@ class SimulationExecutor:
         }
         self._store.patch(
             instance_id,
-            status=PLATFORM_SUCCEEDED,
-            carla_status="COMPLETED",
-            message=None,
+            status=PLATFORM_SUCCEEDED if passed else PLATFORM_FAILED,
+            carla_status="COMPLETED" if passed else "FAILED",
+            message=message,
             progress_percent=100.0,
             current_time_s=round(elapsed, 3),
             finished_at=time.time(),
@@ -992,7 +1051,7 @@ class SimulationExecutor:
         self._upload_recording(context)
         self._publish(record, evaluation, artifacts)
         self._publish_node_result(instance_id)
-        logger.info(f"Instance completed: {instance_id}, passed={evaluation.passed}")
+        logger.info(f"Instance completed: {instance_id}, passed={passed}")
 
     def _fail_instance(self, instance_id: str, message: str) -> None:
         """标记 failed（保持平台可读的失败原因）。"""
@@ -1073,7 +1132,18 @@ class SimulationExecutor:
         edge_control_frames: Optional[int] = None
         # V3.12.0：边缘链路数据质量摘要（S-B2 三态判定输入）；未装配/读取失败为 None
         data_quality: Optional[dict[str, Any]] = None
+        # V3.12.8：真 SIL 完成度快照（航点进度/偏道/卡滑），供应评估裁决
+        # （仅边缘链路 SIL 启用；非 SIL 脚本场景不参与，避免误伤旧场景判定）
+        sil_completion: Optional[dict[str, Any]] = None
         if context.edge_link is not None:
+            get_sil = getattr(runner, "sil_completion_snapshot", None)
+            if callable(get_sil):
+                try:
+                    raw_sil = get_sil()
+                    if isinstance(raw_sil, dict) and raw_sil:
+                        sil_completion = raw_sil
+                except Exception:  # noqa: BLE001  快照读取失败不阻断评估
+                    sil_completion = None
             try:
                 edge_control_frames = int(context.edge_link.stats.get("control_received", 0) or 0)
             except Exception:  # noqa: BLE001  诊断读取失败不阻断评估
@@ -1119,6 +1189,9 @@ class SimulationExecutor:
             max_twin_pose_error_m=_criteria_float(criteria.get("max_twin_pose_error_m")),
             # V3.12.0：数据质量输入（None 时保持旧行为，不判 INVALID）
             data_quality=data_quality,
+            # V3.12.8：真 SIL 完成度判据（非 SIL/无航点快照时为空，不参与裁决）
+            sil_completion=sil_completion,
+            max_lane_offset_m=_criteria_float(criteria.get("max_lane_offset_m")),
         )
 
     def _write_artifacts(

@@ -544,6 +544,13 @@ class SceneEvaluationResult:
         return payload
 
 
+#: V3.12.8：真 SIL 默认偏道阈值（米）——车道半宽（对齐 builtin_scenario
+#: ``_EGO_BRAKE_LANE_HALF_M=2.0``）；平台可用 success_criteria.max_lane_offset_m 覆盖。
+_DEFAULT_SIL_LANE_DEPARTURE_M = 2.0
+#: V3.12.8：航点到达容差（米）——终航点距车中心在此时也视为到达。
+_DEFAULT_SIL_WAYPOINT_REACH_M = 3.0
+
+
 class EvaluationEngine:
     """评估指标计算主引擎。
 
@@ -573,6 +580,8 @@ class EvaluationEngine:
         max_tracking_error_m: float | None = None,
         max_twin_pose_error_m: float | None = None,
         data_quality: dict[str, Any] | None = None,
+        sil_completion: dict[str, Any] | None = None,
+        max_lane_offset_m: float | None = None,
     ) -> SceneEvaluationResult:
         """计算单场景的完整评估结果。
 
@@ -612,6 +621,12 @@ class EvaluationEngine:
             data_quality: 链路数据质量摘要（V3.12.0，``edge_link.data_quality``
                 结构）；None 时保持存量 PASSED/FAILED 二态语义，给出时按规范
                 §7.2 判定 INVALID（不计入通过率分母）。
+            sil_completion: 真 SIL 完成度观测快照（V3.12.8，
+                ``BuiltinScenario.sil_completion_snapshot``：航点总数/路线长度/
+                实际进度/终航点距离/最大偏道/卡滞计数）；None/空 dict 时不启用
+                SIL 完成度判据（非 SIL / 旧调用向后兼容）。
+            max_lane_offset_m: 平台下发的最大偏道阈值（米，V3.12.8；可选，
+                缺省用 ``_DEFAULT_SIL_LANE_DEPARTURE_M``）。
 
         Returns:
             SceneEvaluationResult。
@@ -703,6 +718,72 @@ class EvaluationEngine:
             or twin_error_observed is None
             or twin_error_observed <= max_twin_pose_error_m
         )
+        # V3.12.8：真 SIL 完成度判据（不再只凭 elapsed≥duration 判 succeeded）：
+        # 已下发航点时必须沿路线推进、未偏出车道、未出现物理/低速卡滑。
+        sil_ok = True
+        sil_reasons: list[str] = []
+        sil: dict[str, Any] = dict(sil_completion) if sil_completion else {}
+        if sil:
+            lane_observed = sil.get("lane_offset_max_m")
+            lane_limit = (
+                max_lane_offset_m
+                if max_lane_offset_m is not None
+                else _DEFAULT_SIL_LANE_DEPARTURE_M
+            )
+            try:
+                if lane_observed is not None and float(lane_observed) > float(lane_limit):
+                    sil_ok = False
+                    sil_reasons.append("sil_lane_departure")
+            except (TypeError, ValueError):
+                pass
+            try:
+                if int(sil.get("physical_stuck_events") or 0) > 0:
+                    sil_ok = False
+                    sil_reasons.append("sil_physical_stuck")
+                if int(sil.get("speed_stuck_events") or 0) > 0:
+                    sil_ok = False
+                    sil_reasons.append("sil_speed_stuck")
+            except (TypeError, ValueError):
+                pass
+            try:
+                total_wp = int(sil.get("waypoint_total") or 0)
+            except (TypeError, ValueError):
+                total_wp = 0
+            if total_wp > 0:
+                route_len = float(sil.get("route_length_m") or 0.0)
+                progress = float(sil.get("progress_m") or 0.0)
+                expected_speed = (
+                    float(desired_speed_ms)
+                    if desired_speed_ms is not None and float(desired_speed_ms) > 0.0
+                    else None
+                )
+                # 进度下限：时长期望里程的 20%（容忍合法待行/避让，拦截原地画龙/卡死）
+                min_progress = max(3.0, 0.02 * route_len)
+                if expected_speed is not None and scene_duration_s > 0.0:
+                    min_progress = min(
+                        route_len * 0.9,
+                        max(min_progress, expected_speed * float(scene_duration_s) * 0.2),
+                    )
+                if completed and progress < min_progress:
+                    sil_ok = False
+                    sil_reasons.append("sil_route_not_progressed")
+                if (
+                    completed
+                    and expected_speed is not None
+                    and route_len > 0.0
+                    and route_len <= expected_speed * float(scene_duration_s) * 0.8
+                    and not bool(sil.get("completed_route", False))
+                ):
+                    final_dist = sil.get("final_waypoint_distance_m")
+                    try:
+                        near_final = final_dist is not None and float(final_dist) <= (
+                            _DEFAULT_SIL_WAYPOINT_REACH_M
+                        )
+                    except (TypeError, ValueError):
+                        near_final = False
+                    if not near_final:
+                        sil_ok = False
+                        sil_reasons.append("sil_waypoints_not_completed")
         success_criteria = {
             "no_collision": safety.collision_count == 0,
             "max_speed_deviation": round(max_speed_deviation, 3),
@@ -732,6 +813,10 @@ class EvaluationEngine:
             "max_twin_pose_error_m": twin_error_observed,
             "max_twin_pose_error_limit": max_twin_pose_error_m,
             "max_twin_pose_error_ok": twin_ok,
+            # V3.12.8：真 SIL 完成度（航点进度/偏道/卡滞）观测与判据
+            "sil_completion": sil if sil else None,
+            "sil_completion_ok": sil_ok,
+            "sil_completion_reasons": sil_reasons,
         }
 
         # 任务指标：基于成功准则判定通过/失败（文档 §9.3 步骤 5）
@@ -747,6 +832,7 @@ class EvaluationEngine:
             and min_thw_ok
             and tracking_ok
             and twin_ok
+            and sil_ok
         )
 
         # 等级判定（单场景用 pass/fail，批量用 pass_rate）

@@ -926,7 +926,9 @@ class EdgeLinkRuntime:
         limit_ms = self._edge_settings.sim_lag_timeout_ms
         if limit_ms <= 0 or self._sim_time is None or self._last_control_sim_ts is None:
             return False
-        tripped = (self._sim_time - self._last_control_sim_ts) > limit_ms / 1000.0
+        # V3.12.8：取绝对偏差——车端控制帧 sim_ts 超前当前 sim_time（时钟口径错位/混钟）
+        # 同样是链路时序异常，旧实现只判正值会使负滞后永不触发、看门狗形同虚设。
+        tripped = abs(self._sim_time - self._last_control_sim_ts) > limit_ms / 1000.0
         if tripped:
             # V3.12.0：留痕供 data_quality 判 control_starved/clock_stalled
             self._lag_tripped_any = True

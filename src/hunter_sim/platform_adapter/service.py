@@ -459,6 +459,35 @@ class AdapterService:
             return fallback
         return dict(raw) if isinstance(raw, dict) else fallback
 
+    def sim_data(self, instance_id: str) -> dict[str, Any]:
+        """仿真数据上行（SimDataProducer）失败计数（V3.12.8）。
+
+        未接入 Cloud/未创建 producer 时返回 enabled=False + 零计数；
+        失败计数永远可见（即使 producer 已断开）。
+        """
+        fallback: dict[str, Any] = {
+            "enabled": False,
+            "send_errors": 0,
+            "async_errors": 0,
+            "buffer_dropped": 0,
+            "buffer_size": 0,
+        }
+        getter = getattr(self._executor, "sim_data_status", None)
+        if not callable(getter):
+            return fallback
+        try:
+            raw = getter(instance_id)
+        except Exception as exc:  # noqa: BLE001  只读视图不得因瞬时异常 500
+            logger.debug(f"Read sim_data status failed for {instance_id}: {exc}")
+            return fallback
+        if not isinstance(raw, dict):
+            return fallback
+        merged = dict(fallback)
+        merged.update(raw)
+        # 执行器明确返回 enabled=False（无 producer）时保留 False，不得伪装已接入
+        merged["enabled"] = bool(raw.get("enabled", True))
+        return merged
+
     def runtime_status(self) -> dict[str, Any]:
         """仿真端运行态汇总（可视化客户端顶栏）。
 
@@ -472,10 +501,18 @@ class AdapterService:
         sensor: dict[str, Any] = {"attached": False, "counts": {}, "streams": {}}
         ros: dict[str, Any] = {"enabled": False, "topics": {}}
         edge_link: dict[str, Any] = {"enabled": False, "control_source": "script"}
+        sim_data: dict[str, Any] = {
+            "enabled": False,
+            "send_errors": 0,
+            "async_errors": 0,
+            "buffer_dropped": 0,
+            "buffer_size": 0,
+        }
         if current is not None:
             sensor = self.sensors(current.instance_id)
             ros = self.ros(current.instance_id)
             edge_link = self.edge_link(current.instance_id)
+            sim_data = self.sim_data(current.instance_id)
         return {
             "instances": {"total": len(records), "active": len(active)},
             "active_instance": None if current is None else current.to_view(),
@@ -489,6 +526,8 @@ class AdapterService:
                 if self._settings.cloud.enabled
                 else "",
                 "kafka_bootstrap": self._settings.kafka.bootstrap_servers,
+                # V3.12.8：仿真数据上行失败计数（面板可见一次失败）
+                "sim_data": sim_data,
             },
             "sensor": sensor,
             "ros": ros,

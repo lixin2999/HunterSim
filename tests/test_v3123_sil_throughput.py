@@ -227,7 +227,8 @@ class TestSimTsRateLimit:
         墙钟完全不动，验证判定走的是采集时刻 sim_ts 轴而非处理时刻墙钟轴。
         """
         clock = _Clock()
-        link, prod = _make_link(clock, monkeypatch)
+        # V3.12.8 默认 rgb 5Hz 保守档；本用例验证 10Hz 超频判定语义，显式指定 10Hz
+        link, prod = _make_link(clock, monkeypatch, rgb_fps=10.0)
         assert link.publish_sensor("rgb", 0.0, 0, b"a") is True
         assert link.publish_sensor("rgb", 0.02, 0, b"b") is False
         assert link.publish_sensor("rgb", 0.05, 0, b"c") is False
@@ -260,7 +261,8 @@ class TestSimTsRateLimit:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         clock = _Clock()
-        link, _prod = _make_link(clock, monkeypatch)
+        # V3.12.8 默认 imu 30Hz；本用例按 50Hz 步长验证回退语义，显式指定 50Hz
+        link, _prod = _make_link(clock, monkeypatch, imu_fps=50.0)
         assert link.publish_sensor("imu", 5.0, 0, b"a") is True
         assert link.publish_sensor("imu", 4.0, 0, b"b") is False  # 回退且墙钟未过 20ms
         clock.advance(0.03)
@@ -291,12 +293,18 @@ class TestSimTsRateLimit:
         link, _prod = _make_link(_Clock(), monkeypatch)
         fps = link.frame_fps_map()
         assert set(fps) == {"rgb", "depth", "lidar", "imu", "ego_state"}
-        assert fps["rgb"] == pytest.approx(10.0)
-        assert fps["imu"] == pytest.approx(50.0)
+        # V3.12.8 带宽保守档默认：rgb/lidar 5Hz、imu 30Hz、ego_state 20Hz
+        # （depth 默认 2Hz 可能被本地 .env EDGE_LINK_DEPTH_FPS 覆盖，仅验显式覆盖）
+        assert fps["rgb"] == pytest.approx(5.0)
+        assert fps["lidar"] == pytest.approx(5.0)
+        assert fps["imu"] == pytest.approx(30.0)
         assert fps["ego_state"] == pytest.approx(20.0)
-        link2, _prod2 = _make_link(_Clock(), monkeypatch, rgb_fps=5.0, depth_fps=2.0)
+        link2, _prod2 = _make_link(
+            _Clock(), monkeypatch, rgb_fps=8.0, imu_fps=40.0, depth_fps=2.0
+        )
         fps2 = link2.frame_fps_map()
-        assert fps2["rgb"] == pytest.approx(5.0)
+        assert fps2["rgb"] == pytest.approx(8.0)
+        assert fps2["imu"] == pytest.approx(40.0)
         assert fps2["depth"] == pytest.approx(2.0)
 
     def test_producer_max_block_ms_reduced(

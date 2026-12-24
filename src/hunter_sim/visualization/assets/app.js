@@ -491,6 +491,16 @@
     if (active) {
       platText += " · 实例 " + (active.status || "?");
     }
+    // V3.12.8：sim_status/telemetry 上行（SimDataProducer）失败计数也要在面板可见，
+    // 不能只看 EdgeLink（edge_sensor）的 send_errors。
+    var simData = platform.sim_data || {};
+    var simErr = (simData.send_errors || 0) + (simData.async_errors || 0);
+    var simDataText = simData.enabled ?
+      "同步 " + (simData.send_errors || 0) +
+      " · 异步 " + (simData.async_errors || 0) +
+      " · 丢缓冲 " + (simData.buffer_dropped || 0) +
+      " · 缓冲 " + (simData.buffer_size || 0)
+      : "—";
 
     fillKv($("edge-info"), [
       ["仿真端", simText, carla.connected === true ? "" : "err"],
@@ -520,6 +530,7 @@
         edge.send_errors === undefined ? "—" : String(edge.send_errors),
         edge.send_errors > 0 ? "warn" : ""
       ],
+      ["仿真数据上行", simDataText, simErr > 0 || (simData.buffer_dropped || 0) > 0 ? "warn" : ""],
       ["链路时长", enabled ? humanDuration(edge.uptime_s) : "—"]
     ]);
 
@@ -837,9 +848,24 @@
     }
     var updatedAt = formatTimestamp(payload.updated_at);
     var updatedAge = timestampAge(payload.updated_at);
+    // V3.12.8：RTF 口径 = 仿真时间增量 / 墙钟增量（低 RTF 时两个时间轴打开口径）
+    var rtfText = "";
+    if (
+      typeof payload.current_time_s === "number" &&
+      payload.started_at &&
+      typeof Date !== "undefined"
+    ) {
+      var startedMs = parseTimestamp(payload.started_at);
+      if (startedMs) {
+        var wallElapsed = (Date.now() - startedMs.getTime()) / 1000;
+        if (wallElapsed > 0.5) {
+          rtfText = " · RTF " + num(payload.current_time_s / wallElapsed, 2) + "×";
+        }
+      }
+    }
     rows.push(
       ["进度", progress],
-      ["仿真时间", simTimeText(payload.current_time_s, payload.total_time_s)],
+      ["仿真时间", simTimeText(payload.current_time_s, payload.total_time_s) + rtfText],
       ["参与者（含自车）", num(payload.actors_count, 0)],
       ["碰撞", num(payload.collisions, 0)],
       ["车道侵入", num(payload.lane_invasions, 0)],
@@ -1159,7 +1185,9 @@
     }
     setNote(
       "sensor-note",
-      payload.attached ? "运行器已挂载 · 累计 " + total + " 帧" : "当前实例无活动运行器（未开始或已结束）"
+      payload.attached
+        ? "运行器已挂载 · 累计 " + total + " 帧（墙钟=Unix 时间，仿真时刻=场景时钟；RTF=仿真时间增量 / 墙钟增量）"
+        : "当前实例无活动运行器（未开始或已结束）"
     );
 
     var ros = payload.ros || {};

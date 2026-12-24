@@ -590,13 +590,10 @@ def _render_text(results: list[CheckResult]) -> str:
 
 
 def _version_text() -> str:
-    """包版本（未安装时降级为 unknown）。"""
-    try:
-        from importlib.metadata import version
+    """应用版本（V3.12.8：与面板/探针同源，源码树 pyproject 优先）。"""
+    from hunter_sim.common.version import app_version
 
-        return version("hunter-sim")
-    except Exception:  # noqa: BLE001  源码直跑无包元数据
-        return "0.0.0+unknown"
+    return app_version()
 
 
 def _cmd_version(_args: argparse.Namespace) -> int:

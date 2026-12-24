@@ -6167,10 +6167,15 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 
 ---
 
-## V3.12.8 — 低通刹车归零阈值上调 1e-3 → 3e-2（真 SIL 低速「走一步停一下」收口）
+## V3.12.8 — 真 SIL「车辆不停左右转向、无法沿车道直行」异常分析报告全量修复 + 低通刹车归零阈值上调 1e-3 → 3e-2
 
 **发布日期**：2026-12-24
-**版本定位**：问题完善（patch）。V3.12.7 把低通刹车残留尾巴归零后，「钉死-弹射」多秒卡滞段已消除，但现场纯 CARLA 第 5 轮阈值寻优显示 1e-3 仍偏保守：阈值越小拖尾越长（1e-3 从 ~0.2 衰减到 0 仍约 12 tick=0.48s），而 CARLA 对任何 `brake>0` 都会压制油门、且把刹停后的车继续钉在原地，导致每次超速刹车后多出约 0.5s 停顿（卡滞 tick 40%、均速 0.417 m/s）。本版将 `_EGO_CTRL_BRAKE_SNAP_EPS` 上调为 3e-2：仍严格小于最小有效刹车首 tick（`alpha×GAIN×DEADBAND = 0.35×0.8×0.15 = 0.042`），不误清有效刹车；纯 CARLA 结果与无刹车/无 EMA 参照齐平。无契约变更（不涉及 HunterCore/HunterEdge）。
+**版本定位**：问题完善 + 真 SIL 全量修复（patch，版本保持 3.12.8）。本版含两条主线：
+
+1. **低通刹车归零阈值上调 1e-3 → 3e-2**（真 SIL 低速「走一步停一下」收口，见「变更 A」）：V3.12.7 把低通刹车残留尾巴归零后，「钉死-弹射」多秒卡滞段已消除，但现场纯 CARLA 第 5 轮阈值寻优显示 1e-3 仍偏保守：阈值越小拖尾越长（1e-3 从 ~0.2 衰减到 0 仍约 12 tick=0.48s），而 CARLA 对任何 `brake>0` 都会压制油门、且把刹停后的车继续钉在原地，导致每次超速刹车后多出约 0.5s 停顿（卡滞 tick 40%、均速 0.417 m/s）。上调为 3e-2 后仍严格小于最小有效刹车首 tick（`alpha×GAIN×DEADBAND = 0.35×0.8×0.15 = 0.042`），不误清有效刹车；纯 CARLA 结果与无刹车/无 EMA 参照齐平。
+2. **真 SIL「车辆不停左右转向、无法沿车道直行」异常分析报告全量修复**（见「变更 B」）：版本展示单一事实源（前端 `/viz`、探针、CLI 统一读 `pyproject.toml` → 显示 3.12.8）、时钟口径统一（场景时钟写 `sim_ts`，CARLA 绝对时间放 `meta.carla_ts`）、上行默认降载档、SIL 航点 4m×16、SIL 完成度/偏道/卡滞判据与终态 `failed`、世界帧推进与面板 RTF 诊断、启动期旧日志归档隔离、`sim_data` 上行可观测、资产降级显式告警。
+
+无契约破坏（`meta.carla_ts` 为开放 `meta` 的附加可选键，无 schema 变更）；配套 HunterEdge V0.5.5 / HunterCore V1.30.5。
 
 ### 定性依据（`scripts/diag_ego_stick_slip_v3.py` 第 4~5 轮）
 
@@ -6190,7 +6195,7 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 
 - 取值约束：有效刹车只在 `error < -DEADBAND`（超速 >0.15）时产生，最小目标 `0.8×0.15 = 0.12`，经低通首 tick 最小 `0.35×0.12 = 0.042`；阈值必须严格小于 0.042，3e-2 留 1.4× 余量。
 
-### 变更
+### 变更 A：低通刹车归零阈值（1e-3 → 3e-2）
 
 **A. 阈值上调（`scene_runner/builtin_scenario.py`）**
 
@@ -6205,31 +6210,92 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 
 1. 阈值语义断言改为「严格小于最小有效刹车首 tick（`alpha×GAIN×DEADBAND`）」；新增 `test_minimal_active_brake_onset_not_snapped`（刚越过死区的最小有效刹车 `target_b≈0.12`、低通首 tick≈0.042 不被误清）。
 
+### 变更 B：真 SIL 异常分析报告全量修复
+
+**A. 版本单一事实源（前端/探针/CLI 统一显示 3.12.8）**
+
+1. 新增 `common/version.py::app_version()`：按 `pyproject.toml` `[project].version` → `importlib.metadata.version("hunter-sim")` → `"0.0.0+unknown"` 顺序解析；`visualization/routes.py`、`probes/app.py`、`cli/main.py` 三处版本解析全部改调用（此前各自硬编码/各读各的，前端顶栏会显示旧版本）。
+2. `/viz/api/status` 的 `platform` 段补 `sim_data` 零值骨架（未装配时字段仍在，面板不再空白）。
+
+**B. 时钟口径统一（`scene_runner/builtin_scenario.py` / `cloud/edge_link.py`）**
+
+1. `BuiltinScenario` 每 tick 广播当前场景时钟 `_edge_sim_time`，`_SensorFrame` 增 `sim_time`；真 SIL 上行信封 `sim_ts` 改由场景时钟（scene tick 时间）填写，CARLA `data.timestamp` 移入 `meta.carla_ts` 作溯源（`meta` 为开放对象，属附加可选键）。
+2. `edge_link` 的 sim-time 滞后判据改为 `abs(sim_time - last_control_sim_ts) > limit_ms / 1000.0`（按双向偏差判定，不再只看单向落后）。
+
+**C. 上行降载默认档（`common/models.py` `EdgeLinkSettings`）**
+
+1. 默认帧率下调：`rgb_fps` 10→5、`depth_fps` 10→2、`lidar_fps` 10→5、`imu_fps` 50→30、`ego_state_fps` 20 不变；无新增环境变量（仍可用 `EDGE_LINK_*_FPS` 逐项覆盖）。
+
+**D. SIL 航点粒度（`scene_runner/builtin_scenario.py`）**
+
+1. `_SIL_WAYPOINT_STEP_M` 20→4.0、`_SIL_WAYPOINT_COUNT` 8→16（总里程 64m 不变，受契约 `meta.waypoints` `maxItems=32` 约束）：20m×8 会跨过弯道，车端纯 P 控制持续过调蛇行并最终卡滞。
+
+**E. SIL 结果判定与终态（`builtin_scenario.py` / `scene_runner_service.py` / `evaluation_engine.py` / `platform_adapter/executor.py`）**
+
+1. `BuiltinScenario` 新增 `sil_completion_snapshot()`：返回 `{waypoint_total, route_length_m, progress_m, progress_fraction, final_waypoint_distance_m, completed_route, lane_offset_max_m, physical_stuck_events, speed_stuck_events, traveled_distance_m}`（`_update_sil_route_progress()` 按点到线段投影求进度；`_sil_lane_offset_max_m` / `_ego_phys_stuck_count` / `_speed_stuck_count` 统计）；`SceneRunnerService` 新增 `sil_completion_snapshot` 属性透传；`executor` 评估路径读取该快照，`max_lane_offset_m` 可由 `success_criteria.max_lane_offset_m` 覆盖。
+2. `EvaluationEngine.evaluate_scene` 新增参数 `sil_completion` / `max_lane_offset_m`，新增常量 `_DEFAULT_SIL_LANE_DEPARTURE_M=2.0`、`_DEFAULT_SIL_WAYPOINT_REACH_M=3.0`，SIL 判据：
+   - `sil_lane_departure`：最大横向偏移超阈值（默认 2.0m）；
+   - `sil_physical_stuck` / `sil_speed_stuck`：物理卡滞 / 低速卡滞事件；
+   - `sil_route_not_progressed`：进度不足 `min_progress = max(3.0, 0.02×route_len)`（有 `desired_speed_ms` 且 `scene_duration_s>0` 时取 `max(该值, 期望速度×时长×0.2)` 并封顶 `route_len×0.9`）；
+   - `sil_waypoints_not_completed`：`route_len ≤ 期望速度×时长×0.8` 且未 `completed_route` 且终航点距离 >3.0m。
+3. `success_criteria` 写 `sil_completion`（空则 `None`）/`sil_completion_ok`/`sil_completion_reasons`；`passed` 需 `sil_ok`。`executor` 终态改为 `PLATFORM_SUCCEEDED if passed else PLATFORM_FAILED`、`carla_status` `COMPLETED`/`FAILED`，`message` 写失败原因，`failure_reasons`（INVALID → `invalid_reasons`，FAILED → `sil_completion_reasons`）。
+
+**F. 诊断与面板（`scene_runner/scene_runner_service.py` / `visualization/`）**
+
+1. `SceneRunnerService._check_world_frame_advance(tick_count)`：每 tick 比对 CARLA world frame，delta≠1 时 30s 限频 WARNING `CARLA world frame advanced by %d per tick (tick=%d frame=%d)：存在其它 tick 源或非同步模式`。
+2. `/viz` SIL 链路卡新增「仿真数据上行」行（同步 / 异步 / 丢缓冲 / 缓冲）；自车状态「仿真时间」后缀 `· RTF X×`；传感器表头「最新帧时间」→「墙钟时间」，sensor-note 补「墙钟=Unix 时间，仿真时刻=场景时钟；RTF=仿真时间增量 / 墙钟增量」。
+3. `overview` 慢编码告警文案补充。
+
+**G. `sim_data` 上行可观测（`cloud/sim_data_producer.py` / `platform_adapter/service.py`）**
+
+1. `SimDataProducer` 新增 `_SEND_ERROR_LOG_INTERVAL_S=10.0`、`_send_errors/_async_errors/_buffer_dropped` 计数与 `stats()`，发送失败告警改 10s 节流汇总（`_warn_send_error_throttled`：首条必报 + 窗口内抑制数）；缓冲重投失败计数。
+2. `AdapterService.sim_data(instance_id)`（fallback 零值，`enabled` 保留 raw 值）；`runtime_status` 的 `platform` 段输出 `sim_data`。
+
+**H. 启动期日志隔离（`common/utils.py`）**
+
+1. 新增 `_isolate_previous_log_file(log_file, backup_count)`：`configure_logging` 启动时把非空旧日志归档为 `<stem>-<mtime:YYYYmmdd-HHMMSS><ext>`（重名加 pid），仅保留最近 `backup_count` 份；单轮排障不再与历史轮日志混杂。
+
+**I. 资产降级显式告警（`builtin_scenario.py` / `platform_adapter/scene_mapper.py`）**
+
+1. ego 蓝图缺失降级（回退通用车辆、运动学仍按 HUNTER SE 轴距/舵角换算）日志级别升为 WARNING；动物参与者降级补 `participant_asset_degraded` WARNING（含 `animal_kind`、速度按行人范围夹取说明）；`animal_asset_missing` 告警文案补「CARLA 0.9.16 无动物资产，已显式降级为 walker 外观 + 行人步行步态，速度按行人范围夹取」。
+2. 舵角/最小半径注释对齐（物理极限 `v·tan(0.7)/2.9 ≈ 0.29v`、最小半径 ≈3.44m），与 HunterEdge V0.5.5 `CRUISE_PARAMS` 的 `cruise_min_turn_radius=4.0` 对齐。
+
+**J. 测试（`tests/test_v3128_sil_hardening.py` 20 项 + 既有用例同步）**
+
+1. 新增 `tests/test_v3128_sil_hardening.py` 20 项：版本单一事实源与 `sim_data` 骨架、日志归档（mtime 后缀/空文件不归档/仅留最近 `backup_count` 份）、producer 发送失败 10s 节流与统计、`AdapterService.sim_data`、`evaluate_scene` SIL 判据（健康通过 / 偏道 / 物理与低速卡滞 / 路由未推进 / 航点未走完）；`test_v3110_evaluation.py` / `test_v3123_sil_throughput.py` / `test_v3818_panel_fixes.py` / `test_v390_edge_link_viz.py` 同步默认值、信封与 `args` 断言。
+
 ### 验证
 
 - 专项 `pytest tests/test_v3127_brake_ema_snap.py -q`：**5 passed**（原 4 项 + 新增 1 项）。
-- 全量 `pytest tests -q`：**2132 passed**（V3.12.7 基线 2131 → 净增 1）；`flake8` 改动文件 0 告警；`mypy src/hunter_sim`（strict）0 错误。
+- 专项 `pytest tests/test_v3128_sil_hardening.py -q`：**20 passed**。
+- 全量 `pytest tests -q --ignore=tests\performance`：**2152 passed**（V3.12.7 基线 2131 → 刹车 +1、真 SIL 全量修复 +20）；`ruff check --select E,F,W --line-length 120` 改动/新增 12 个 py 文件 0 告警。
 
 ### 分发
 
-镜像 tag `hunter-sim:3.12.8`；`pyproject.toml` 版本 `3.12.8`。
+镜像 tag `hunter-sim:3.12.8`；`pyproject.toml` 版本 `3.12.8`（`common/version.py` 为全仓库版本单一事实源）。
 
 ### 向后兼容与行为变化
 
-- **行为变化仅限松刹车尾数**：刹车量 <3% 时不再下发（正常刹车起始 ≥4.2%、稳态制动 ≥12% 不受影响）；`stale` 看门狗保持 `_EGO_BRAKE_HOLD=0.3` 不经低通，不变。
-- **无新增 env / 无契约变更**：真 SIL 与确定性控制同步受益；旧版车端/平台完全兼容。
-- **配套版本**：无（无契约变更，只需升 HunterSim）。
+- **版本展示统一**：前端 `/viz` 顶栏、探针 `/health`、`huntersim version` 均读 `pyproject.toml` 版本，统一显示 `3.12.8`。
+- **信封字段**：`sim_ts` 语义收敛为场景时钟；`meta.carla_ts` 为开放 `meta` 的附加可选键（旧消费端忽略未知键，无 schema 变更）。
+- **默认上行帧率下调**：rgb/depth/lidar/imu 默认 5/2/5/30 Hz，可 `EDGE_LINK_*_FPS` 逐项覆盖；上行带宽与编码压力下降。
+- **SIL 判定更严格**：新增偏道 / 物理卡滞 / 低速卡滞 / 路由未推进 / 航点未走完判据，评估未通过时终态为 `failed`（此前 `succeeded` 掩盖评估 fail）。
+- **行为变化（刹车）**：刹车量 <3% 时不再下发（正常刹车起始 ≥4.2%、稳态制动 ≥12% 不受影响）；`stale` 看门狗保持 `_EGO_BRAKE_HOLD=0.3` 不经低通，不变。
+- **无新增 env / 无契约破坏**：旧版车端/平台兼容（车端需配 HunterEdge V0.5.5 才获得时钟权威与巡航保守化）。
+- **配套版本**：HunterEdge V0.5.5（`session.py` ego_state 时钟权威 + 混钟门控、`sil_bridge_agent` 空闲巡检指数退避 `idle_discovery_interval_s`、`CRUISE_PARAMS` 横向保守化、`auto_mission` 航向 P+D `cruise_kd_yaw` 与无会话不发 `/cmd_vel`）；HunterCore V1.30.5（无契约变更，门禁复验 + 文档联动）。
 
 ### 文档同步明细
 
 - `pyproject.toml`：`version` 3.12.7 → **3.12.8**。
-- `README.md`：当前版本 → 3.12.8，能力清单追加 V3.12.8 要点，契约段补阈值口径，测试基线 → 2132 passed。
-- `user_manual.md`：版本头 → V3.12.8；§5.17 补 V3.12.8 口径（阈值 3e-2 与寻优依据）。
-- `deployment_and_operations.md`：版本头 → V3.12.8；真 SIL 排障速查表补 V3.12.8 行；新增 `### V3.12.7 → V3.12.8` 升级章节。
-- `docs/单机部署指南.md`：版本头 → V3.12.8；补充预期补 V3.12.8 条目；故障速查表补 V3.12.8 行。
-- `.env.example`：本次无新增环境变量，保持不变。
+- `README.md`：当前版本保持 3.12.8，能力清单追加 V3.12.8 全量修复要点，契约段补 `meta.carla_ts` 附加键与默认 fps 降载，测试基线 → 2152 passed。
+- `user_manual.md`：版本头 → V3.12.8；§5.17 补 V3.12.8 口径（阈值 3e-2 与寻优依据 + 全量修复表）。
+- `deployment_and_operations.md`：版本头 → V3.12.8；真 SIL 排障速查表补 V3.12.8 全量修复行；`### V3.12.7 → V3.12.8` 升级章节补全量修复内容与 2152 passed。
+- `docs/单机部署指南.md`：版本头 → V3.12.8；补充预期补 V3.12.8 全量修复条目；故障速查表补 V3.12.8 行。
+- `.env.example`：本版无新增环境变量，保持不变。
 
 ### 遗留
 
-- `frame/tick=2.00`（每次 `world.tick()` 推进 2 个服务端帧、`elapsed/tick=2×fixed_delta`）仍存在，待后续排查（与卡滞无因果）。
-- 行覆盖率未在 V3.12.8 重测（V3.12.0 实测 84.85% 为最近基线）。
+- `frame/tick=2.00`（每次 `world.tick()` 推进 2 个服务端帧、`elapsed/tick=2×fixed_delta`）仍存在，待后续排查（与卡滞无因果）；本版新增 `_check_world_frame_advance` 限频 WARNING 便于现场一次性定位（外部 tick 源/非同步模式）。
+- SIL 判据阈值（偏道 2.0m、终航点 3.0m、进度下限 20%）为保守初值，需真 SIL 实跑标定后固化。
+- 车端 `colcon build --packages-select sil_bridge_agent auto_mission` 与真 SIL 实机复测待 Jetson（本机 Windows 无 ROS2）。
+- 行覆盖率与 `mypy strict` 未在 V3.12.8 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。

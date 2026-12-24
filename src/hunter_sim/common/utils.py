@@ -146,6 +146,53 @@ def clear_request_id() -> None:
     structlog.contextvars.unbind_contextvars("request_id")
 
 
+def _isolate_previous_log_file(log_file: str, backup_count: int) -> Optional[str]:
+    """启动时归档上一次运行的日志文件，避免跨轮次日志混入（V3.12.8）。
+
+    旧行为直接向 ``logs/huntersim.log`` 追加写：11:10 的历史报错与当轮日志
+    交错在一起，排查时无法判断某行属于哪一次运行。这里在创建新 handler 前
+    把已有非空文件改名为 ``<stem>-<mtime:YYYYmmdd-HHMMSS><ext>``（保留历史），
+    当前 ``log_file`` 仅承载本次运行的输出；归档只保留最近 ``backup_count`` 份。
+
+    Returns:
+        归档后的路径；无需归档（不存在/为空/改名失败）时返回 None。
+    """
+    if not log_file or not os.path.exists(log_file):
+        return None
+    try:
+        if os.path.getsize(log_file) <= 0:
+            return None
+        directory = os.path.dirname(log_file) or "."
+        stem, ext = os.path.splitext(os.path.basename(log_file))
+        mtime = time.strftime("%Y%m%d-%H%M%S", time.localtime(os.path.getmtime(log_file)))
+        archived = os.path.join(directory, f"{stem}-{mtime}{ext}")
+        if os.path.exists(archived):
+            archived = os.path.join(directory, f"{stem}-{mtime}-{os.getpid()}{ext}")
+        os.replace(log_file, archived)
+    except OSError:
+        return None
+    # 仅保留最近 backup_count 份归档（与轮转备份数同口径）
+    try:
+        keep = max(1, int(backup_count))
+        prefix = f"{stem}-"
+        candidates = sorted(
+            (
+                name
+                for name in os.listdir(directory)
+                if name.startswith(prefix) and name.endswith(ext) and name != os.path.basename(log_file)
+            ),
+            reverse=True,
+        )
+        for name in candidates[keep:]:
+            try:
+                os.remove(os.path.join(directory, name))
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return archived
+
+
 def configure_logging(
     log_level: str = "INFO",
     json_logs: bool = False,
@@ -161,7 +208,9 @@ def configure_logging(
     - ``json_logs``：为真时 stdlib 与 structlog 两套日志均经
       ``ProcessorFormatter`` 渲染为 JSON（含 request_id/时间戳/级别）；
     - ``log_file``：非空时额外接入 ``RotatingFileHandler``（按字节轮转，
-      容器部署可保持 stdout 另选日志驱动接管）。
+      容器部署可保持 stdout 另选日志驱动接管）；V3.12.8 起每次启动先把
+      上一次运行的日志归档为 ``<stem>-<YYYYmmdd-HHMMSS><ext>``，保证当前
+      文件只含本次运行（按 run 隔离，旧日志不再混入）。
 
     Args:
         log_level: DEBUG/INFO/WARNING/ERROR/CRITICAL。
@@ -227,6 +276,8 @@ def configure_logging(
         directory = os.path.dirname(log_file)
         if directory:
             os.makedirs(directory, exist_ok=True)
+        # V3.12.8：按启动轮次隔离日志文件，避免旧运行日志混入当前日志
+        _isolate_previous_log_file(log_file, log_backup_count)
         file_handler = logging.handlers.RotatingFileHandler(
             log_file,
             maxBytes=log_max_bytes,
