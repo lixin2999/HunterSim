@@ -6,6 +6,8 @@
 直到尾数逐 tick 衰减到浮点下溢（~200 tick）才弹射一次，随后超速刹车再次写入
 残留，形成周期性「钉死-弹射」。本组用例守护两条 EMA 路径（真 SIL 边控 / 确定性
 控制）在刹车量低于 ``_EGO_CTRL_BRAKE_SNAP_EPS`` 时精确归零、正在刹车时不误清。
+V3.12.8 按现场纯 CARLA 阈值寻优把阈值 1e-3 → 3e-2（须严格小于最小有效刹车首
+ tick = alpha×GAIN×DEADBAND = 0.042），本组用例随之守护「最小有效刹车不被误清」。
 
 用桩件隔离 CARLA，不依赖真实服务器。
 """
@@ -131,6 +133,18 @@ class TestEdgeControlBrakeSnap:
         assert scenario._ego_ctrl_brake > _EGO_CTRL_BRAKE_SNAP_EPS  # noqa: SLF001
         assert ego._control.brake > 0.0  # noqa: SLF001
 
+    def test_minimal_active_brake_onset_not_snapped(self) -> None:
+        """刚越过死区的最小有效刹车（target_b≈0.12，低通首 tick≈0.042）不得被误清。"""
+        ego = _ego(speed=1.351)
+        scenario = _attached(
+            _make_scenario(control_driver=lambda _dt: _cmd(linear_x=1.2)), ego
+        )
+        scenario._apply_edge_control(0.02)  # noqa: SLF001
+        expected = _EGO_CTRL_EMA_ALPHA * 0.8 * (1.351 - 1.2)
+        assert scenario._ego_ctrl_brake == pytest.approx(expected)  # noqa: SLF001
+        assert scenario._ego_ctrl_brake > _EGO_CTRL_BRAKE_SNAP_EPS  # noqa: SLF001
+        assert ego._control.brake > 0.0  # noqa: SLF001
+
 
 class TestDeterministicControlBrakeSnap:
     def test_brake_pulse_then_decay_reaches_exact_zero(
@@ -159,5 +173,5 @@ class TestDeterministicControlBrakeSnap:
 
 
 def test_snap_epsilon_is_small_positive_threshold() -> None:
-    """阈值语义：正数且远小于最小有效制动（超速刚越过死区 0.15 → brake 0.12）。"""
-    assert 0.0 < _EGO_CTRL_BRAKE_SNAP_EPS < 0.01
+    """阈值语义：正数且严格小于最小有效刹车首 tick（alpha×GAIN×DEADBAND=0.042）。"""
+    assert 0.0 < _EGO_CTRL_BRAKE_SNAP_EPS < _EGO_CTRL_EMA_ALPHA * 0.8 * 0.15

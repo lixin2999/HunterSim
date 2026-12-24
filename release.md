@@ -6164,3 +6164,72 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 ### 遗留
 
 - `frame/tick=2.00`（每次 `world.tick()` 推进 2 个服务端帧、`elapsed/tick=2×fixed_delta`）在 `substepping=False` 下依然存在，需后续排查（服务器/双客户端/`world.tick()` 语义），当前不影响本版卡滞修复。
+
+---
+
+## V3.12.8 — 低通刹车归零阈值上调 1e-3 → 3e-2（真 SIL 低速「走一步停一下」收口）
+
+**发布日期**：2026-12-24
+**版本定位**：问题完善（patch）。V3.12.7 把低通刹车残留尾巴归零后，「钉死-弹射」多秒卡滞段已消除，但现场纯 CARLA 第 5 轮阈值寻优显示 1e-3 仍偏保守：阈值越小拖尾越长（1e-3 从 ~0.2 衰减到 0 仍约 12 tick=0.48s），而 CARLA 对任何 `brake>0` 都会压制油门、且把刹停后的车继续钉在原地，导致每次超速刹车后多出约 0.5s 停顿（卡滞 tick 40%、均速 0.417 m/s）。本版将 `_EGO_CTRL_BRAKE_SNAP_EPS` 上调为 3e-2：仍严格小于最小有效刹车首 tick（`alpha×GAIN×DEADBAND = 0.35×0.8×0.15 = 0.042`），不误清有效刹车；纯 CARLA 结果与无刹车/无 EMA 参照齐平。无契约变更（不涉及 HunterCore/HunterEdge）。
+
+### 定性依据（`scripts/diag_ego_stick_slip_v3.py` 第 4~5 轮）
+
+- 第 4 轮机制证实：`const_thr_brake_1e4` / `const_thr_brake_1e2`（恒定油门 0.84 + 恒定 `brake=1e-4/1e-2`）总位移 0.00m、卡滞 tick 100%、整段 40s 钉死 → CARLA 中任何 `brake>0` 都完全压制油门（脚本判定行显示 NO_STALL 仅因判据要求 ≥2 个卡滞段）。
+- 第 5 轮阈值寻优（P 环 40s @ Town06，同一出生点）：
+
+| 阈值 | 总位移 | 均速 | 卡滞 tick 占比 | 卡滞段 |
+|------|--------|------|----------------|--------|
+| 无（baseline，拖尾至浮点下溢） | 1.18m | 0.030 m/s | 95.6% | 5 |
+| 0.0001 | 12.59m | 0.315 m/s | 56.2% | 0 |
+| 0.001（V3.12.7 原值） | 16.68~16.81m | 0.417~0.421 m/s | 39.9~40.0% | 0 |
+| 0.01 | 29.68m | 0.743 m/s | 8.2% | 0 |
+| 0.02 | 33.21m | 0.831 m/s | 1.3% | 0 |
+| **0.03（本版取值）** | **45.16m** | **1.130 m/s** | **1.1%** | **0** |
+| 参照：`p_ring_no_brake` | 46.80m | 1.171 m/s | 1.1% | 0 |
+| 参照：`p_ring_instant_ema`（无拖尾） | 45.09m | 1.128 m/s | 1.2% | 0 |
+
+- 取值约束：有效刹车只在 `error < -DEADBAND`（超速 >0.15）时产生，最小目标 `0.8×0.15 = 0.12`，经低通首 tick 最小 `0.35×0.12 = 0.042`；阈值必须严格小于 0.042，3e-2 留 1.4× 余量。
+
+### 变更
+
+**A. 阈值上调（`scene_runner/builtin_scenario.py`）**
+
+1. `_EGO_CTRL_BRAKE_SNAP_EPS`: `1e-3` → `3e-2`；注释补充阈值寻优数据与上限约束（< 0.042）。
+2. 两条 EMA 路径（`_apply_edge_control` / `_apply_ego_manual_speed`）的归零逻辑本身不变。
+
+**B. 诊断脚本（`scripts/diag_ego_stick_slip_v3.py`）**
+
+1. 第 4 轮补充实验新增 `p_ring_floor_2e2`（0.02）/ `p_ring_floor_3e2`（0.03）阈值寻优变体与汇总解读。
+
+**C. 测试（`tests/test_v3127_brake_ema_snap.py`）**
+
+1. 阈值语义断言改为「严格小于最小有效刹车首 tick（`alpha×GAIN×DEADBAND`）」；新增 `test_minimal_active_brake_onset_not_snapped`（刚越过死区的最小有效刹车 `target_b≈0.12`、低通首 tick≈0.042 不被误清）。
+
+### 验证
+
+- 专项 `pytest tests/test_v3127_brake_ema_snap.py -q`：**5 passed**（原 4 项 + 新增 1 项）。
+- 全量 `pytest tests -q`：**2132 passed**（V3.12.7 基线 2131 → 净增 1）；`flake8` 改动文件 0 告警；`mypy src/hunter_sim`（strict）0 错误。
+
+### 分发
+
+镜像 tag `hunter-sim:3.12.8`；`pyproject.toml` 版本 `3.12.8`。
+
+### 向后兼容与行为变化
+
+- **行为变化仅限松刹车尾数**：刹车量 <3% 时不再下发（正常刹车起始 ≥4.2%、稳态制动 ≥12% 不受影响）；`stale` 看门狗保持 `_EGO_BRAKE_HOLD=0.3` 不经低通，不变。
+- **无新增 env / 无契约变更**：真 SIL 与确定性控制同步受益；旧版车端/平台完全兼容。
+- **配套版本**：无（无契约变更，只需升 HunterSim）。
+
+### 文档同步明细
+
+- `pyproject.toml`：`version` 3.12.7 → **3.12.8**。
+- `README.md`：当前版本 → 3.12.8，能力清单追加 V3.12.8 要点，契约段补阈值口径，测试基线 → 2132 passed。
+- `user_manual.md`：版本头 → V3.12.8；§5.17 补 V3.12.8 口径（阈值 3e-2 与寻优依据）。
+- `deployment_and_operations.md`：版本头 → V3.12.8；真 SIL 排障速查表补 V3.12.8 行；新增 `### V3.12.7 → V3.12.8` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.8；补充预期补 V3.12.8 条目；故障速查表补 V3.12.8 行。
+- `.env.example`：本次无新增环境变量，保持不变。
+
+### 遗留
+
+- `frame/tick=2.00`（每次 `world.tick()` 推进 2 个服务端帧、`elapsed/tick=2×fixed_delta`）仍存在，待后续排查（与卡滞无因果）。
+- 行覆盖率未在 V3.12.8 重测（V3.12.0 实测 84.85% 为最近基线）。

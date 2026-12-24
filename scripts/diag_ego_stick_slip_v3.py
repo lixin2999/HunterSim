@@ -37,8 +37,15 @@
 * ``const_thr_brake_1e4``        恒定 0.84 + 恒定 brake=1e-4（验证任何 brake>0 都卡死）
 * ``const_thr_brake_1e2``        恒定 0.84 + 恒定 brake=1e-2
 * ``p_ring_floor_1e2``           P 环 EMA 后 brake<0.01 置 0（验证修复阈值）
+* ``p_ring_floor_2e2``           P 环 EMA 后 brake<0.02 置 0（阈值寻优：启动有效刹车首一脚 EMA = 0.35×0.8×0.15 = 0.042）
+* ``p_ring_floor_3e2``           P 环 EMA 后 brake<0.03 置 0
 * ``p_ring_floor_1e3``           P 环 EMA 后 brake<0.001 置 0
 * ``p_ring_floor_1e4``           P 环 EMA 后 brake<0.0001 置 0
+
+第 5 轮寻优结论（现场实测，Town06 P 环 40s）：0.001→16.68m/0.417/40.0%；0.01→
+29.68m/0.743/8.2%；0.02→33.21m/0.831/1.3%；0.03→45.16m/1.130/1.1%（与
+``p_ring_no_brake`` 46.80m/1.171/1.1% 齐平）→ V3.12.8 定
+``_EGO_CTRL_BRAKE_SNAP_EPS=3e-2``（须严格小于最小有效刹车首脚 0.042）。
 
 用法（在装有 ``carla`` 模块的解释器中执行；CARLA 服务器需已启动）::
 
@@ -201,6 +208,16 @@ def build_experiments() -> list[Experiment]:
             name="p_ring_floor_1e2",
             description="P 环 EMA 后 brake<0.01 直接置 0（测修复阈值）",
             brake_floor=0.01,
+        ),
+        Experiment(
+            name="p_ring_floor_2e2",
+            description="P 环 EMA 后 brake<0.02 直接置 0（阈值寻优；有效刹车首脚 EMA=0.042）",
+            brake_floor=0.02,
+        ),
+        Experiment(
+            name="p_ring_floor_3e2",
+            description="P 环 EMA 后 brake<0.03 直接置 0（阈值寻优）",
+            brake_floor=0.03,
         ),
         Experiment(
             name="p_ring_floor_1e3",
@@ -576,7 +593,13 @@ def print_summary(rows: list[tuple[str, v2.Verdict, str]]) -> None:
             print(f"- 恒定 0.84 + 恒定微小刹车（{key}）：未卡死（位移 {v.total_dx:.2f}m）"
                   " → brake>0 不压制油门，机制判断有误")
     floor_notes: list[str] = []
-    for key in ("p_ring_floor_1e2", "p_ring_floor_1e3", "p_ring_floor_1e4"):
+    for key in (
+        "p_ring_floor_1e2",
+        "p_ring_floor_2e2",
+        "p_ring_floor_3e2",
+        "p_ring_floor_1e3",
+        "p_ring_floor_1e4",
+    ):
         v = verdicts.get(key)
         if v is None:
             continue
