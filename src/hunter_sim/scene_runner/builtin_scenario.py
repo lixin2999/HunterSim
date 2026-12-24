@@ -270,11 +270,42 @@ _EDGE_GEAR_SHIFT_STOP_MS = 0.5
 #: N>0 每 N 个 tick 打一条 WARNING（同时带指令/回读控制/速度/位姿/世界近距 Actor），
 #: 0 或未设置 = 关闭（默认，行为与 V3.12.4 一致）。建议 N=10（5Hz）或 N=50（1Hz）。
 _EDGE_TRACE_ENV = "HUNTER_SIM_EDGE_TRACE"
+#: V3.12.5：`.env` 兜底缓存（只读一次；存 HUNTER_SIM_EDGE_TRACE 的原始值）。
+_DOTENV_TRACE_CACHE: Optional[str] = None
+
+
+def _edge_trace_from_dotenv() -> str:
+    """从 CWD 的 ``.env`` 读取 ``HUNTER_SIM_EDGE_TRACE``（只读一次并缓存）。
+
+    ``.env`` 由 pydantic Settings 直接读文件解析、不注入 ``os.environ``，
+    ``huntersim up`` 拉起的子进程（Popen 继承真实进程环境）也就看不到它；
+    故这里直接读文件兜底，使「写在 .env」与「进程环境变量」两种写法都生效。
+    只认行首 ``HUNTER_SIM_EDGE_TRACE=``，剥行内 ``#`` 注释与引号；IO 异常按未配置处理。
+    """
+    global _DOTENV_TRACE_CACHE
+    if _DOTENV_TRACE_CACHE is None:
+        value = ""
+        try:
+            with open(".env", encoding="utf-8") as handle:
+                for line in handle:
+                    text = line.strip()
+                    if not text.startswith(f"{_EDGE_TRACE_ENV}="):
+                        continue
+                    raw_value = text.partition("=")[2].split("#", 1)[0]
+                    value = raw_value.strip().strip("'\"")
+                    break
+        except OSError:
+            value = ""
+        _DOTENV_TRACE_CACHE = value
+    return _DOTENV_TRACE_CACHE
 
 
 def _edge_trace_every() -> int:
-    """读取真 SIL 逐 tick 诊断 trace 采样间隔（N>0 每 N tick 一条；空/非法/<=0 = 关闭）。"""
-    raw = os.getenv(_EDGE_TRACE_ENV, "").strip()
+    """读取真 SIL 逐 tick 诊断 trace 采样间隔（N>0 每 N tick 一条；空/非法/<=0 = 关闭）。
+
+    优先级：进程环境变量 > CWD ``.env`` > 默认 0（关闭）。
+    """
+    raw = os.getenv(_EDGE_TRACE_ENV, "").strip() or _edge_trace_from_dotenv()
     if not raw:
         return 0
     try:

@@ -24,6 +24,7 @@ import pytest
 from hunter_sim.cloud import edge_link as edge_link_module
 from hunter_sim.cloud.edge_link import EdgeLinkRuntime
 from hunter_sim.common.models import EdgeLinkSettings, HunterSimSettings, KafkaSettings
+from hunter_sim.scene_runner import builtin_scenario as builtin_scenario_module
 from hunter_sim.scene_runner.builtin_scenario import (
     BuiltinScenario,
     _edge_trace_every,
@@ -320,6 +321,49 @@ class TestEdgeTraceEnv:
         else:
             monkeypatch.setenv("HUNTER_SIM_EDGE_TRACE", raw)
         assert _edge_trace_every() == expected
+
+    def test_dotenv_fallback_used_when_env_absent(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        # .env 不会被 pydantic 注入 os.environ，需文件兜底才生效
+        (tmp_path / ".env").write_text(
+            "# comment\nHUNTER_SIM_EDGE_TRACE=25  # 5Hz 采样\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("HUNTER_SIM_EDGE_TRACE", raising=False)
+        monkeypatch.setattr(builtin_scenario_module, "_DOTENV_TRACE_CACHE", None)
+        assert _edge_trace_every() == 25
+
+    def test_env_takes_precedence_over_dotenv(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        (tmp_path / ".env").write_text(
+            "HUNTER_SIM_EDGE_TRACE=25\n", encoding="utf-8"
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("HUNTER_SIM_EDGE_TRACE", "5")
+        monkeypatch.setattr(builtin_scenario_module, "_DOTENV_TRACE_CACHE", None)
+        assert _edge_trace_every() == 5
+
+    def test_dotenv_absent_or_invalid_is_disabled(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Any,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("HUNTER_SIM_EDGE_TRACE", raising=False)
+        monkeypatch.setattr(builtin_scenario_module, "_DOTENV_TRACE_CACHE", None)
+        assert _edge_trace_every() == 0
+        (tmp_path / ".env").write_text(
+            "HUNTER_SIM_EDGE_TRACE=abc\n", encoding="utf-8"
+        )
+        monkeypatch.setattr(builtin_scenario_module, "_DOTENV_TRACE_CACHE", None)
+        assert _edge_trace_every() == 0
 
     def test_trace_disabled_by_default(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture

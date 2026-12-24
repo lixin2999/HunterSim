@@ -6028,18 +6028,18 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 
 **B. 逐 tick 控制诊断 trace（`scene_runner/builtin_scenario.py`）**
 
-1. 新增 env `HUNTER_SIM_EDGE_TRACE`（N>0 每 N 个 tick 打一条 WARNING，建议 N=10（5Hz）或 N=50（1Hz）；0/空/非法/负数 = 关，**默认关即与 V3.12.4 完全一致**）与 `_edge_trace_every()` 动态读取函数。
+1. 新增 env `HUNTER_SIM_EDGE_TRACE`（N>0 每 N 个 tick 打一条 WARNING，建议 N=10（5Hz）或 N=50（1Hz）；0/空/非法/负数 = 关，**默认关即与 V3.12.4 完全一致**）与 `_edge_trace_every()` 动态读取函数：优先级「进程环境变量 > CWD `.env` > 关」——`.env` 由 pydantic Settings 直接读文件解析、不注入 `os.environ`，`huntersim up` 拉起的子进程（Popen 继承真实进程环境）看不到它，故新增 `_edge_trace_from_dotenv()` 只读兜底（首次读取后缓存，剔行内 `#` 注释与引号，IO 异常按未配置）。
 2. `_apply_edge_control()` 在 `_apply_vehicle_control()` **之前**调用 `_trace_edge_tick(...)`：一条日志同时带 `stale`、`ctl`（v/w/sim_ts/step/bmiss）、`tgt`（换算目标 t/b/s）、`apd`（EMA 后实际下发 t/b/s/rev）、`rb`（**本 tick 下发前**回读的上一 tick 车辆侧残留控制，TM autopilot 在 tick 内接管时可暴露不一致）、`v_fwd`/`v`、`pose`（x/y/z/yaw）、`near_scene`（仅已登记参与者，原 `_nearest_actor_summary`）与 `near_world`（整世界 5m 内……）——四类根因判据全在一行。
 3. 新增 `_nearest_world_actors_summary(max_dist=5.0, limit=4)`：遍历 `world.get_actors()` 取 5m 内 `type_id@距离`（排除自车，最多 4 条 + `(+N)`，无则 `none`），用于点名未登记/残留 Actor；所有读取失败降级 `n/a`，异常不影响控制输出；`__init__` 新增 `_edge_trace_ticks` 计数。
 
 ### 测试
 
-- 新增 `tests/test_v3125_edge_trace.py`（18 项）：`HUNTER_SIM_EDGE_TRACE` 解析（未设/空/0/负/非法/正整数）、默认关不打 trace；跃迁日志 `init->waiting_first` / `waiting_first->active` / `active->watchdog_age`（`age_ms=1000`）/ `active->sim_lag`（`sim_lag_s=1.50`）/ `->grace`、连续 stale 仅 1 条、稳态不打印；trace 行字段齐备、`near_world` 点名未登记 `vehicle.truck@1.0m` 且排除自车、N 采样、`rb` 取 apply 前回读（TM 覆盖可辨）、读回/世界异常降级 `n/a` 且控制照常、stale tick trace 与零油保持行为不变。
+- 新增 `tests/test_v3125_edge_trace.py`（21 项）：`HUNTER_SIM_EDGE_TRACE` 解析（未设/空/0/负/非法/正整数）、默认关不打 trace；`.env` 兜底（环境变量缺失时读 CWD `.env`（含行内 `#` 注释）、环境变量优先于 `.env`、无 `.env` 或值非法=关闭）；跃迁日志 `init->waiting_first` / `waiting_first->active` / `active->watchdog_age`（`age_ms=1000`）/ `active->sim_lag`（`sim_lag_s=1.50`）/ `->grace`、连续 stale 仅 1 条、稳态不打印；trace 行字段齐备、`near_world` 点名未登记 `vehicle.truck@1.0m` 且排除自车、N 采样、`rb` 取 apply 前回读（TM 覆盖可辨）、读回/世界异常降级 `n/a` 且控制照常、stale tick trace 与零油保持行为不变。
 
 ### 验证
 
-- 新增专项 `pytest tests/test_v3125_edge_trace.py -q`：**18 passed**。
-- 全量 `pytest tests -q`：**2122 passed**（V3.12.4 基线 2104 → 净增 18）；`flake8` 改动文件 0 告警；`mypy src/hunter_sim`（strict）0 错误。
+- 新增专项 `pytest tests/test_v3125_edge_trace.py -q`：**21 passed**。
+- 全量 `pytest tests -q`：**2125 passed**（V3.12.4 基线 2104 → 净增 21）；`flake8` 改动文件 0 告警；`mypy src/hunter_sim`（strict）0 错误。
 
 ### 分发
 
@@ -6048,14 +6048,14 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 ### 向后兼容与行为变化
 
 - **行为零变化**：控制换算、看门狗刹停、帧屏障、上行限频、评估/契约全部不变；默认不打任何新日志（`HUNTER_SIM_EDGE_TRACE` 未设置）。
-- **新增 env**：`HUNTER_SIM_EDGE_TRACE`（诊断专用，默认关）；`.env.example` 补注释行。
+- **新增 env**：`HUNTER_SIM_EDGE_TRACE`（诊断专用，默认关；进程环境变量 > CWD `.env` > 默认关，两种写法均生效）；`.env.example` 补注释行。
 - **新增日志**：`EdgeLink 控制断流/控制恢复`（状态跃迁各一条）、`edge_tick_trace`（仅显式开启时）；均为中文 WARNING/INFO，不影响既有日志口径。
 - **配套版本**：无（无契约变更，只需升 HunterSim）。
 
 ### 文档同步明细
 
 - `pyproject.toml`：`version` 3.12.4 → **3.12.5**。
-- `README.md`：当前版本 → 3.12.5，能力清单追加 V3.12.5 要点，测试基线 → 2122 passed。
+- `README.md`：当前版本 → 3.12.5，能力清单追加 V3.12.5 要点，测试基线 → 2125 passed。
 - `user_manual.md`：版本头 → V3.12.5；§5.17 补 V3.12.5 诊断口径与判读表。
 - `deployment_and_operations.md`：版本头 → V3.12.5；真 SIL 排障速查表补 V3.12.5 行；新增 `### V3.12.4 → V3.12.5` 升级章节。
 - `docs/单机部署指南.md`：版本头 → V3.12.5；补充预期补 V3.12.5 条目（`huntersim version` 预期 `3.12.5`）。
