@@ -266,6 +266,23 @@ _EDGE_STEER_MIN_SPEED_MS = 0.5
 #: 前进/倒车高频抖动；换挡前必须先把车停稳到 _EDGE_GEAR_SHIFT_STOP_MS 以下。
 _EDGE_REVERSE_SWITCH_MS = 0.3
 _EDGE_GEAR_SHIFT_STOP_MS = 0.5
+#: V3.12.5：真 SIL 逐 tick 控制诊断 trace 采样间隔（env ``HUNTER_SIM_EDGE_TRACE``）：
+#: N>0 每 N 个 tick 打一条 WARNING（同时带指令/回读控制/速度/位姿/世界近距 Actor），
+#: 0 或未设置 = 关闭（默认，行为与 V3.12.4 一致）。建议 N=10（5Hz）或 N=50（1Hz）。
+_EDGE_TRACE_ENV = "HUNTER_SIM_EDGE_TRACE"
+
+
+def _edge_trace_every() -> int:
+    """读取真 SIL 逐 tick 诊断 trace 采样间隔（N>0 每 N tick 一条；空/非法/<=0 = 关闭）。"""
+    raw = os.getenv(_EDGE_TRACE_ENV, "").strip()
+    if not raw:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
 #: V3.8.4：最小车距采样上限（防超长场景内存膨胀）。
 _MAX_MIN_DISTANCE_SAMPLES = 20000
 
@@ -529,6 +546,8 @@ class BuiltinScenario(CustomScenarioBase):
         self._edge_stale_frames: int = 0
         self._edge_last_linear_x: float = 0.0
         self._edge_last_angular_z: float = 0.0
+        # V3.12.5：逐 tick 诊断 trace 计数（env HUNTER_SIM_EDGE_TRACE 门控，默认关）
+        self._edge_trace_ticks: int = 0
         # V3.8.6：物理卡滞保护计时与告警标志（油门高却不动→停油保持制动）。
         self._ego_phys_stuck_since_s: float = 0.0
         self._ego_phys_stuck_warned: bool = False
@@ -2602,6 +2621,17 @@ class BuiltinScenario(CustomScenarioBase):
             self._ego_ctrl_throttle += alpha * (throttle - self._ego_ctrl_throttle)
             self._ego_ctrl_brake += alpha * (brake - self._ego_ctrl_brake)
             self._ego_ctrl_steer += alpha * (steer - self._ego_ctrl_steer)
+        self._trace_edge_tick(
+            control,
+            failed=failed,
+            stale=stale,
+            linear_x=linear_x,
+            angular_z=angular_z,
+            target_throttle=throttle,
+            target_brake=brake,
+            target_steer=steer,
+            current=current,
+        )
         self._apply_vehicle_control(
             self._ego,
             throttle=self._ego_ctrl_throttle,
@@ -2609,6 +2639,153 @@ class BuiltinScenario(CustomScenarioBase):
             steer=self._ego_ctrl_steer,
             reverse=self._edge_reverse,
         )
+
+    def _trace_edge_tick(
+        self,
+        control: Any,
+        *,
+        failed: bool,
+        stale: bool,
+        linear_x: float,
+        angular_z: float,
+        target_throttle: float,
+        target_brake: float,
+        target_steer: float,
+        current: float,
+    ) -> None:
+        """真 SIL 逐 tick 诊断 trace（V3.12.5，仅日志、默认关、不改任何控制输出）。
+
+        env ``HUNTER_SIM_EDGE_TRACE=N``（N>0 每 N 个 tick 打一条 WARNING，0/未设=关）
+        一次运行即可区分卡滞四类根因：
+
+        * **链路断流（A）**：``stale=True`` 占比高（配合 edge_link 的
+          ``EdgeLink 控制断流: state=...`` 归因行看是墙钟 age 还是 sim_lag）；
+        * **场景内阻挡（B）**：``stale=False`` 且 ``tgt/apd`` 油门高，但
+          ``v_fwd≈0``，``near_scene`` 空/远而 ``near_world`` 点名近距未登记 Actor；
+        * **第二控制源覆盖（C）**：``rb``（本 tick 下发前回读的上一 tick 残留控制，
+          TM autopilot 在 tick 内接管时会变成 TM 的控制）与上次 ``apd`` 不一致；
+        * **倒车/满舵（D）**：``rev=True`` 或 ``apd`` steer 接近 ±1 且位姿/航向变化异常。
+
+        所有读取失败均降级为 ``n/a``，任何异常都不影响控制输出。
+        """
+        every = _edge_trace_every()
+        if every <= 0 or self._ego is None:
+            return
+        self._edge_trace_ticks += 1
+        if self._edge_trace_ticks % every != 0:
+            return
+        ctl = "n/a"
+        if failed:
+            ctl = "failed"
+        elif control is not None:
+            try:
+                ctl = (
+                    f"v={_safe_float(getattr(control, 'linear_x', 0.0)):.2f}"
+                    f",w={_safe_float(getattr(control, 'angular_z', 0.0)):.2f}"
+                    f",sim_ts={getattr(control, 'sim_ts', None)}"
+                    f",step={getattr(control, 'step_id', None)}"
+                    f",bmiss={bool(getattr(control, 'barrier_miss', False))}"
+                )
+            except Exception:  # noqa: BLE001
+                ctl = "n/a"
+        rb = "n/a"
+        try:
+            get_control = getattr(self._ego, "get_control", None)
+            if callable(get_control):
+                prev_ctrl = get_control()
+                rb = (
+                    f"t={float(prev_ctrl.throttle):.2f},"
+                    f"b={float(prev_ctrl.brake):.2f},"
+                    f"s={float(prev_ctrl.steer):.2f},"
+                    f"rev={bool(prev_ctrl.reverse)}"
+                )
+        except Exception:  # noqa: BLE001
+            rb = "n/a"
+        pose = "n/a"
+        try:
+            transform = self._ego.get_transform()
+            pose = (
+                f"x={float(transform.location.x):.2f},"
+                f"y={float(transform.location.y):.2f},"
+                f"z={float(transform.location.z):.2f},"
+                f"yaw={float(transform.rotation.yaw):.1f}"
+            )
+        except Exception:  # noqa: BLE001
+            pose = "n/a"
+        near_scene = "n/a"
+        try:
+            near_scene = self._nearest_actor_summary()
+        except Exception:  # noqa: BLE001
+            near_scene = "n/a"
+        near_world = self._nearest_world_actors_summary()
+        logger.warning(
+            "edge_tick_trace #%d sim=%.2f step=%s stale=%s ctl=(%s) "
+            "cmd=(v=%.2f,w=%.2f) tgt=(t=%.2f,b=%.2f,s=%.2f) "
+            "apd=(t=%.2f,b=%.2f,s=%.2f,rev=%s) rb=(%s) "
+            "v_fwd=%.2f v=%.2f pose=(%s) near_scene=%s near_world=%s",
+            self._edge_trace_ticks,
+            self.elapsed_seconds,
+            self._step_id,
+            stale,
+            ctl,
+            linear_x,
+            angular_z,
+            target_throttle,
+            target_brake,
+            target_steer,
+            self._ego_ctrl_throttle,
+            self._ego_ctrl_brake,
+            self._ego_ctrl_steer,
+            self._edge_reverse,
+            rb,
+            current,
+            self._current_speed(self._ego),
+            pose,
+            near_scene,
+            near_world,
+        )
+
+    def _nearest_world_actors_summary(
+        self, max_dist: float = 5.0, limit: int = 4
+    ) -> str:
+        """整世界 ``max_dist`` 米内最近 Actor 摘要（仅诊断，V3.12.5）。
+
+        与 :meth:`_nearest_actor_summary`（只遍历 ``self._actors`` 已登记参与者）
+        互补：卡滞若由未登记 Actor（路边静态物、上一轮残留、地图自带车辆）造成，
+        参与者摘要显示 ``n/a``/很远，这里能直接点名 ``type_id@距离``。只读
+        get_transform，任何失败降级 ``n/a``，不得影响控制输出。
+        """
+        if self._ego is None:
+            return "n/a"
+        get_actors = getattr(self._world, "get_actors", None)
+        if not callable(get_actors):
+            return "n/a"
+        try:
+            location = self._ego.get_transform().location
+            ex, ey = float(location.x), float(location.y)
+            ego_id = getattr(self._ego, "id", None)
+            actors = list(get_actors())
+        except Exception:  # noqa: BLE001
+            return "n/a"
+        near: list[tuple[float, str]] = []
+        for actor in actors:
+            try:
+                if ego_id is not None and getattr(actor, "id", None) == ego_id:
+                    continue
+                point = actor.get_transform().location
+                dist = math.hypot(float(point.x) - ex, float(point.y) - ey)
+                if dist <= max_dist:
+                    type_id = str(getattr(actor, "type_id", "?"))
+                    near.append((dist, type_id))
+            except Exception:  # noqa: BLE001
+                continue
+        if not near:
+            return "none"
+        near.sort(key=lambda item: item[0])
+        summary = ",".join(f"{tid}@{dist:.1f}m" for dist, tid in near[:limit])
+        if len(near) > limit:
+            summary += f" (+{len(near) - limit})"
+        return summary
 
     def _diagnose_edge_physical_stuck(
         self, throttle: float, steer: float, current: float

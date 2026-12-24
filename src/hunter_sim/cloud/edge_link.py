@@ -65,6 +65,12 @@ V3.12.4（真 SIL 航点下发）：
   实际出生车道链生成航点（CARLA 原始系 ``{x,y,z,yaw}``），随会话 boot 下发给
   车端落盘，替代与出生位姿无关的静态 ``sil_waypoints_<map>.yaml``（车辆从散列
   出生点斜插首个静态航点冲出路外卡死）。
+
+V3.12.5（只增日志的诊断）：
+- ``step()`` 增控制状态跃迁日志 ``EdgeLink 控制断流: state=a->b age_ms=...
+  sim_lag_s=... watchdog_ms=...`` / ``EdgeLink 控制恢复: ...``：仅状态变化时打
+  一条，归因 ``waiting_first``/``grace``/``watchdog_age``/``sim_lag`` 组合，
+  不参与任何判定，不改变看门狗/屏障/控制输出行为。
 """
 
 from __future__ import annotations
@@ -320,6 +326,8 @@ class EdgeLinkRuntime:
         self._resume_grace_until: Optional[float] = None
         self._suppress_control_gap_once = False
         self._watchdog_tripped_any = False
+        # V3.12.5：控制状态跃迁日志去重（只增日志，不参与任何判定）
+        self._stale_state_logged: Optional[str] = None
         self._edge_quality: Optional[dict[str, Any]] = None
         self._edge_quality_flags: list[str] = []
 
@@ -734,6 +742,7 @@ class EdgeLinkRuntime:
         session_envelope: Optional[dict[str, Any]] = None
         session_announce = False
         result: Optional[EdgeControl] = None
+        stale_log: Optional[tuple[bool, str]] = None
         with self._lock:
             self._steps += 1
             now = time.time()
@@ -785,10 +794,14 @@ class EdgeLinkRuntime:
                 self._resume_grace_until is not None
                 and now < self._resume_grace_until
             )
+            stale_state: Optional[str] = None
+            age: Optional[float] = None
+            sim_lag: Optional[float] = None
             if self._last_control_recv_ts is None:
                 # 尚未收到任何控制帧：零速保持，等待车端全栈产出 /cmd_vel
                 self._waiting_first = True
                 self._interrupted = False
+                stale_state = "waiting_first"
                 if self._first_control_timeout(now):
                     result = EdgeControl(
                         0.0,
@@ -811,22 +824,44 @@ class EdgeLinkRuntime:
                 # 卡死但心跳线程仍在发帧时，墙钟 age 不会超阈，仿真时钟却已停滞）
                 # V3.12.1（M1）：恢复宽限期内不判 sim 滞后也不记看门狗留痕
                 sim_stale = False if in_grace else self._sim_lag_exceeded_locked(now)
+                if self._sim_time is not None and self._last_control_sim_ts is not None:
+                    sim_lag = self._sim_time - self._last_control_sim_ts
                 if age > watchdog_s or sim_stale:
                     if in_grace:
                         # 安全上零速保持，但不计故障（暂停后车端帧未及时恢复属预期）
                         result = EdgeControl(0.0, 0.0, stale=True)
+                        stale_state = "grace"
                     else:
                         self._interrupted = True
                         self._sim_lag_tripped = sim_stale and age <= watchdog_s
                         self._watchdog_tripped_any = True
                         result = EdgeControl(0.0, 0.0, stale=True)
+                        if sim_stale and age > watchdog_s:
+                            stale_state = "watchdog_age+sim_lag"
+                        elif sim_stale:
+                            stale_state = "sim_lag"
+                        else:
+                            stale_state = "watchdog_age"
                 else:
                     self._interrupted = False
                     self._sim_lag_tripped = False
+                    stale_state = "active"
                     if self._edge_settings.frame_barrier:
                         result = self._apply_barrier_control_locked(now)
                     else:
                         result = self._apply_control_locked(now)
+            if stale_state is not None and stale_state != self._stale_state_logged:
+                stale_log = self._build_stale_transition_log(
+                    stale_state, self._stale_state_logged, age, sim_lag
+                )
+                self._stale_state_logged = stale_state
+        if stale_log is not None:
+            # V3.12.5：状态跃迁日志移出锁外输出（只增日志，不改变任何控制判定）
+            is_warn, message = stale_log
+            if is_warn:
+                logger.warning(message)
+            else:
+                logger.info(message)
         if session_envelope is not None:
             self._send(session_envelope)
             if session_announce:
@@ -842,6 +877,40 @@ class EdgeLinkRuntime:
                 )
         self._publish_ego_state()
         return result
+
+    def _build_stale_transition_log(
+        self,
+        state: str,
+        prev_state: Optional[str],
+        age: Optional[float],
+        sim_lag: Optional[float],
+    ) -> tuple[bool, str]:
+        """构造控制状态跃迁日志（V3.12.5，只增日志、调用方持锁、不参与任何判定）。
+
+        现场真 SIL 卡滞需区分「链路断流刹停」的三类来源（墙钟 age 超 watchdog、
+        仿真时钟 sim_ts 滞后超 sim_lag_timeout、暂停恢复宽限期）与等待首帧态，
+        本方法把跃迁前后的状态与四个数值打在同一条日志里，一次运行即可归因。
+
+        Returns:
+            ``(is_warn, message)``：非 active 为 WARNING（断流），active 为 INFO（恢复）。
+        """
+        settings = self._edge_settings
+        age_txt = "n/a" if age is None else f"{age * 1000.0:.0f}"
+        lag_txt = "n/a" if sim_lag is None else f"{sim_lag:.2f}"
+        sim_txt = "n/a" if self._sim_time is None else f"{self._sim_time:.2f}"
+        message = (
+            f"sim_id={self._sim_id} state={prev_state or 'init'}->{state} "
+            f"age_ms={age_txt} watchdog_ms={settings.watchdog_ms} "
+            f"sim_lag_s={lag_txt} sim_lag_limit_ms={settings.sim_lag_timeout_ms} "
+            f"sim_time={sim_txt} control_sim_ts={self._last_control_sim_ts} "
+            f"published_step_id={self._published_step_id} "
+            f"control_step_id={self._last_control_step_id} "
+            f"barrier_miss={self._barrier_miss_count} "
+            f"control_frames={self._control_count} steps={self._steps}"
+        )
+        if state == "active":
+            return False, f"EdgeLink 控制恢复: {message}"
+        return True, f"EdgeLink 控制断流: {message}"
 
     def _sim_lag_exceeded_locked(self, now: Optional[float] = None) -> bool:
         """控制帧 sim_ts 是否落后当前 sim_time 超阈（调用方持锁，V3.11.0）。
