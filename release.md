@@ -6105,3 +6105,62 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `deployment_and_operations.md`：版本头 → V3.12.6；真 SIL 排障速查表补 V3.12.6 行；新增 `### V3.12.5 → V3.12.6` 升级章节。
 - `docs/单机部署指南.md`：版本头 → V3.12.6；补充预期补 V3.12.6 条目（`huntersim version` 预期 `3.12.6`）；故障速查表补 V3.12.6 行。
 - `.env.example`：本次无新增环境变量，保持不变。
+
+## V3.12.7 — 真 SIL 卡滞修复：控制低通刹车残留尾巴精确归零
+
+**发布日期**：2026-12-24
+**版本定位**：问题修复（patch）。真 SIL「车辆走一步停一下」卡滞的最终修复：控制输出一阶低通（`alpha=0.35`）对刹车量的渐近衰减留下永不等于 0 的残留尾数（1e-13 级），而 CARLA 对任何 `brake > 0` 的输入都会压制油门（即使 1e-15）：自车以 `throttle≈0.84` 钉死在原地，直到尾数逐 tick 乘 0.65 衰减到浮点下溢（~200 tick）才「弹射」一次（0.23~0.30 m，峰值 ~1.4 m/s 刚越过 P 环超速阈值 1.35），随后超速刹车再次写入残留，形成周期性「钉死-弹射」。本版在两条 EMA 路径（真 SIL 边控 `_apply_edge_control` / 确定性控制 `_apply_ego_manual_speed`）将低于 `1e-3` 的刹车量直接置 `0.0`（同时清掉 EMA 状态）。无契约变更（不涉及 HunterCore/HunterEdge）。
+
+### 定性依据（纯 CARLA 诊断矩阵 v2 → v3，现场复现）
+
+- **v2**（`scripts/diag_ego_stick_slip.py`，11 变体）：P 环 baseline 复现（总位移 2.43 m / 80 s、卡滞 tick 占比 95.5%、周期 8.12 s ≈ 203 tick、每次弹射 0.23 m 峰值 1.38~1.41 m/s、碰撞 0）；walker / overview 相机 / TM autopilot / extra RPC / no_sensors / substepping / 航点起点等变量均不改变复现，仅 substepping=True 弹射更大（0.63 m / 2.20 m/s）。
+- **v3**（`scripts/diag_ego_stick_slip_v3.py`，11 变体）：`p_ring` 复现；`open_loop_084`、`p_ring_no_brake`、`p_ring_instant_ema`、`p_ring_no_brake_instant`、`settle60_then_open` 均消除（45~225 m 正常行驶）；`p_ring_80_then_open` 在切恒定 `0.84` 后 0.6 s 内即加速到 3.56 m/s / 1.15 m（钉死瞬间解除，唯一区别是 `brake` 从残留 `~1e-13` 变为精确 `0.0`）；`settle60_then_p_ring` / `p_ring_z06` 仍复现（与落地静置/出生高度无关）；`p_ring_dt001`（`fixed_delta=0.01`）仍复现但周期**秒数减半**（4.40 s ≈ 220 tick；对照 `p_ring` 8.12 s ≈ 203 tick）→ 周期按 tick 计、与 EMA 逐 tick 衰减至下溢一致；`p_ring_lincoln` 仅首段 7.72 s 后解除（弹射峰值 1.34 m/s 未再越过 1.35 超速阈值 → 未再触发刹车、此后 `brake` 恰为 0 畅行 30.17 m）→ 独立佐证。
+- **对 V3.12.6 说明的更正**：v3 所有变体在 `substepping=False` 回读下仍观测到 `frame/tick=2.00`、`elapsed/tick=2×fixed_delta`（0.04 s）——每 tick 推进 2 个服务端帧的现象**不是** substepping 导致的（V3.12.6 显式置 False 仍保留，用于避免继承残留子步进改变接触解算）；该 2 帧/tick 现象列为独立遗留项待后续排查（与本次卡滞无因果：`brake` 归零后双帧下车辆仍正常行驶）。源码 V3.12.6 两处注释同步更正口径。
+
+### 变更
+
+**A. 场景控制输出低通刹车归零（`scene_runner/builtin_scenario.py`）**
+
+1. 新增常量 `_EGO_CTRL_BRAKE_SNAP_EPS = 1e-3`（含机制/量级注释：0.1% 制动踏板量对减速无意义；超速刚越死区 0.15 时目标刹车 ≥0.12，正常刹车不会被误清）。
+2. `_apply_edge_control()`（真 SIL 边控路径）在 EMA 更新后：`if self._ego_ctrl_brake < _EGO_CTRL_BRAKE_SNAP_EPS: self._ego_ctrl_brake = 0.0`。
+3. `_apply_ego_manual_speed()`（确定性控制路径）同样处理（修复同类潜在钉死）。
+
+**B. 注释口径更正**
+
+1. `execution/plane.py` / `scene_runner/scene_runner_service.py` 的 V3.12.6 `substepping=False` 注释补充 V3.12.7 复核结论（0.04 s/tick 亦可由 `frame/tick=2` 引起，与 substepping 无关）。
+
+**C. 诊断脚本**
+
+1. `scripts/diag_ego_stick_slip_v3.py` 增第 4 轮机制确认实验：`const_thr_brake_1e4` / `const_thr_brake_1e2`（恒定 0.84 + 恒定微小刹车，验证任何 `brake>0` 压制油门）与 `p_ring_floor_1e2` / `p_ring_floor_1e3` / `p_ring_floor_1e4`（EMA 后刹车低于阈值置 0，验证修复阈值）；报告刹车量改为科学计数打印（避免 2 位小数掩盖残留）。
+
+### 测试
+
+- 新增 `tests/test_v3127_brake_ema_snap.py`（4 项）：边控路径刹车脉冲后 EMA 衰减**精确归零**（`== 0.0`，再脉冲仍可归零）、正在刹车（`0.28`）不被阈值误清、确定性控制路径同样精确归零、阈值 `0 < eps < 0.01` 语义。
+
+### 验证
+
+- 新增专项 `pytest tests/test_v3127_brake_ema_snap.py -q`：**4 passed**。
+- 全量 `pytest tests -q`：**2131 passed**（V3.12.6 基线 2127 → 净增 4）；`flake8` 改动文件 0 告警；`mypy src/hunter_sim`（strict）97 个源文件 0 错误。
+
+### 分发
+
+镜像 tag `hunter-sim:3.12.7`；`pyproject.toml` 版本 `3.12.7`。
+
+### 向后兼容与行为变化
+
+- **行为变化仅限控制输出尾数**：低通刹车量 <0.1% 时不再下发（此前下发 1e-13~1e-4 级尾数，物理上无减速效果但会锁死 CARLA 油门）；有效制动（≥0.12）与 `stale` 看门狗（不经低通直接 `_EGO_BRAKE_HOLD`）完全不变。
+- **无新增 env / 无契约变更**：真 SIL 与确定性控制（含事件制动）同步受益；旧版车端/平台完全兼容。
+- **配套版本**：无（无契约变更，只需升 HunterSim）。
+
+### 文档同步明细
+
+- `pyproject.toml`：`version` 3.12.6 → **3.12.7**。
+- `README.md`：当前版本 → 3.12.7，能力清单追加 V3.12.7 要点，契约段补 V3.12.7 口径，测试基线 → 2131 passed。
+- `user_manual.md`：版本头 → V3.12.7；§5.17 补 V3.12.7 口径（低通刹车归零与残留卡滞判读）。
+- `deployment_and_operations.md`：版本头 → V3.12.7；真 SIL 排障速查表补「走一步停一下/周期弹射」行；新增 `### V3.12.6 → V3.12.7` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.7；补充预期补 V3.12.7 条目并更正 V3.12.6 说明；故障速查表补 V3.12.7 行。
+- `.env.example`：本次无新增环境变量，保持不变。
+
+### 遗留
+
+- `frame/tick=2.00`（每次 `world.tick()` 推进 2 个服务端帧、`elapsed/tick=2×fixed_delta`）在 `substepping=False` 下依然存在，需后续排查（服务器/双客户端/`world.tick()` 语义），当前不影响本版卡滞修复。

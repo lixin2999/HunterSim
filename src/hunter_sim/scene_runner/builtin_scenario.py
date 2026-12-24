@@ -259,6 +259,14 @@ def _ego_event_brake_max_hold_s() -> float:
 #: 引起的悬架俯仰/侧倾阶跃（环视相机刚性挂自车，表现为画面抖动）。
 _EGO_CTRL_EMA_ALPHA = 0.35
 
+#: V3.12.7：低通刹车量的「松刹车」归零阈值。一阶低通按 alpha=0.35 衰减只会渐近
+#: 趋近 0（如 1e-13）而永不等于 0，而 CARLA 对任何 ``brake > 0`` 的输入都会压制
+#: 油门：残留尾数把自车钉死在原地（throttle≈0.84 却 v≈0），直到尾数逐 tick 乘
+#: 0.65 衰减到浮点下溢（~200 tick）才弹射一次，随后超速刹车又写入残留，形成
+#: 周期性「钉死-弹射」（现场 v2/v3 纯 CARLA 诊断已复现并钉死此机制）。低于
+#: 0.1% 制动踏板量对减速无意义，直接置 0，同时清掉 EMA 状态防再次滋生残留。
+_EGO_CTRL_BRAKE_SNAP_EPS = 1e-3
+
 #: V3.9.0：真 SIL 外部控制（车端 /cmd_vel）自行车模型换算的最小车速分母（m/s）。
 #: 低速时 ω/v 会发散把转向打满，故给分母兜底（与车端换算口径一致）。
 _EDGE_STEER_MIN_SPEED_MS = 0.5
@@ -2557,6 +2565,10 @@ class BuiltinScenario(CustomScenarioBase):
             self._ego_ctrl_throttle += alpha * (throttle - self._ego_ctrl_throttle)
             self._ego_ctrl_brake += alpha * (brake - self._ego_ctrl_brake)
             self._ego_ctrl_steer += alpha * (steer - self._ego_ctrl_steer)
+            if self._ego_ctrl_brake < _EGO_CTRL_BRAKE_SNAP_EPS:
+                # V3.12.7：EMA 渐近尾巴（即使 1e-13）在 CARLA 仍算「踩了刹车」
+                # 并压制油门 → 必须精确归零，否则周期性钉死（详见常量注释）
+                self._ego_ctrl_brake = 0.0
             throttle = self._ego_ctrl_throttle
             brake = self._ego_ctrl_brake
             steer = self._ego_ctrl_steer
@@ -2652,6 +2664,10 @@ class BuiltinScenario(CustomScenarioBase):
             self._ego_ctrl_throttle += alpha * (throttle - self._ego_ctrl_throttle)
             self._ego_ctrl_brake += alpha * (brake - self._ego_ctrl_brake)
             self._ego_ctrl_steer += alpha * (steer - self._ego_ctrl_steer)
+            if self._ego_ctrl_brake < _EGO_CTRL_BRAKE_SNAP_EPS:
+                # V3.12.7：EMA 渐近尾巴（即使 1e-13）在 CARLA 仍算「踩了刹车」
+                # 并压制油门 → 必须精确归零，否则周期性钉死（详见常量注释）
+                self._ego_ctrl_brake = 0.0
         self._trace_edge_tick(
             control,
             failed=failed,

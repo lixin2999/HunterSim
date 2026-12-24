@@ -502,8 +502,9 @@ class ExecutionPlane:
             settings.synchronous_mode = True
             settings.fixed_delta_seconds = self._fixed_delta_seconds
             # V3.12.6：显式关闭物理子步进——只写 sync + fixed_delta 会继承服务器残留
-            # 的 substepping=True（如外部诊断脚本遗留），同步 50Hz 下把每 tick 实际
-            # 推进翻倍（~0.04 s）并改变接触解算，污染场景物理。
+            # 的 substepping=True（如外部诊断脚本遗留），改变接触解算、污染场景物理。
+            # （V3.12.7 复核：诊断脚本 elapsed/tick=2×fixed_delta 在 substepping=False
+            # 下仍出现（frame/tick=2.00），卡滞主因不在此，而是 EMA 刹车残留尾巴。）
             settings.substepping = False
             world.apply_settings(settings)
             logger.info(
