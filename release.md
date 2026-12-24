@@ -6060,3 +6060,48 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - `deployment_and_operations.md`：版本头 → V3.12.5；真 SIL 排障速查表补 V3.12.5 行；新增 `### V3.12.4 → V3.12.5` 升级章节。
 - `docs/单机部署指南.md`：版本头 → V3.12.5；补充预期补 V3.12.5 条目（`huntersim version` 预期 `3.12.5`）。
 - `.env.example`：新增 `HUNTER_SIM_EDGE_TRACE` 注释（默认关）。
+
+---
+
+## V3.12.6 — 世界切同步时显式关闭物理子步进（清除外部残留 substepping 污染）
+
+**发布日期**：2026-12-24
+**版本定位**：问题修复（patch）。真 SIL 卡滞排查期间，独立 CARLA 诊断脚本（`scripts/diag_ego_stick_slip.py`）曾把服务器 `WorldSettings.substepping` 置 True 后未复原；而运行期切同步（`ExecutionPlane._configure_world` / `SceneRunnerService._ensure_sync_mode`）只写 `synchronous_mode` + `fixed_delta_seconds`，会**继承服务器残留的 `substepping=True`**——同步 50Hz 下每 tick 实际推进约翻倍（~0.04 s / 0.02 s）并改变接触解算，污染场景物理且在诊断口径上与现场不可比。本版两处切同步显式 `settings.substepping = False`；无契约变更（不涉及 HunterCore/HunterEdge）。
+
+### 变更
+
+**A. 执行面切同步（`execution/plane.py`）**
+
+1. `ExecutionPlane._configure_world()` 写 `synchronous_mode=True` + `fixed_delta_seconds` 后追加 `settings.substepping = False`（注释说明残留来源与影响）。
+
+**B. 场景运行器切回同步（`scene_runner/scene_runner_service.py`）**
+
+1. `SceneRunnerService._ensure_sync_mode()` 同上追加 `settings.substepping = False`（重下发/恢复同步幂等路径一并生效；`_restore_async()` 保持原样，异步模式不涉及子步进）。
+
+### 测试
+
+- 新增 `tests/test_v3126_substep_reset.py`（2 项）：`_configure_world` 对残留 `substepping=True` 的 world 回写 `sync=True / fixed_delta=0.02 / substepping=False`；`_ensure_sync_mode` 同样清除残留并调用 TM `set_synchronous_mode(True)`。
+
+### 验证
+
+- 新增专项 `pytest tests/test_v3126_substep_reset.py -q`：**2 passed**。
+- 全量 `pytest tests -q`：**2127 passed**（V3.12.5 基线 2125 → 净增 2）；`flake8` 改动文件 0 告警；`mypy src/hunter_sim`（strict）97 个源文件 0 错误。
+
+### 分发
+
+镜像 tag `hunter-sim:3.12.6`；`pyproject.toml` 版本 `3.12.6`。
+
+### 向后兼容与行为变化
+
+- **行为变化仅限世界设置**：每次切同步/重下发都会把 `substepping` 置 False（干净服务器本就默认 False，零差异）；已残留 True 的服务器从此不再继承，每 tick 恢复按 `fixed_delta_seconds` 等步推进。
+- **无新增 env / 无契约变更**：`carla_server_config.build_sync_settings()` 模型与运行期切换解耦，未改。
+- **配套版本**：无（无契约变更，只需升 HunterSim）。
+
+### 文档同步明细
+
+- `pyproject.toml`：`version` 3.12.5 → **3.12.6**。
+- `README.md`：当前版本 → 3.12.6，能力清单追加 V3.12.6 要点，测试基线 → 2127 passed。
+- `user_manual.md`：版本头 → V3.12.6；§5.17 补 V3.12.6 口径。
+- `deployment_and_operations.md`：版本头 → V3.12.6；真 SIL 排障速查表补 V3.12.6 行；新增 `### V3.12.5 → V3.12.6` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.6；补充预期补 V3.12.6 条目（`huntersim version` 预期 `3.12.6`）；故障速查表补 V3.12.6 行。
+- `.env.example`：本次无新增环境变量，保持不变。

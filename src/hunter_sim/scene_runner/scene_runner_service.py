@@ -965,6 +965,9 @@ class SceneRunnerService:
             if settings is not None:
                 settings.synchronous_mode = True
                 settings.fixed_delta_seconds = 0.02
+                # V3.12.6：同 plane._configure_world——清掉服务器残留 substepping，
+                # 否则会被继承进场景，同步 50Hz 下每 tick 实际推进约翻倍（~0.04 s）。
+                settings.substepping = False
                 self._world.apply_settings(settings)
         except Exception as exc:  # noqa: BLE001  Mock/已销毁世界无设置接口
             logger.debug(f"Enable world sync failed: {exc}")
