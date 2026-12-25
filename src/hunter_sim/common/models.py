@@ -478,6 +478,17 @@ class EdgeLinkSettings(BaseSettings):
             "旧版车端不带 sim_ts 时自动跳过该判据"
         ),
     )
+    sim_lag_confirm_s: float = Field(
+        1.0,
+        ge=0.0,
+        le=10.0,
+        description=(
+            "仿真时钟滞后确认时长（秒，V3.12.9）：sim_ts 超限需连续持续该墙钟秒数才判 "
+            "stale。车端控制帧 sim_ts 透传「最近消费到的上行 sim_ts」，车端消费批节奏 / "
+            "网络抖动会让它短暂滞在阈值边缘；首判立即刹停会造成周期性「走一步停一步」"
+            "（2026-12-24 现场 148 次），故需连续确认；0 = 旧行为（超限即判）"
+        ),
+    )
     max_payload_bytes: int = Field(
         4_194_304,
         ge=1024,

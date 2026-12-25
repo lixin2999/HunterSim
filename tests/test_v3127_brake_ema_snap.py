@@ -102,13 +102,19 @@ class TestEdgeControlBrakeSnap:
         assert ego._control.brake == pytest.approx(first)  # noqa: SLF001
         assert first > _EGO_CTRL_BRAKE_SNAP_EPS
 
-        # 稳态（死区内 target brake=0）：低通逐 tick 衰减，低于阈值即精确 0
+        # 稳态（死区内 target brake=0）：低通逐 tick 衰减，低于阈值即精确 0。
+        # V3.12.9：速度反馈一阶低通使前几拍误差仍略超死区（目标刹车仍为正），
+        # 峰值后单调衰减直至精确归零。
         decay: list[float] = []
         for _ in range(40):
             _drive_edge(scenario, ego, speed=1.2)
             decay.append(scenario._ego_ctrl_brake)  # noqa: SLF001
-        assert decay[0] < first
-        assert decay[0] > 0.0
+        peak = decay.index(max(decay))
+        assert decay[peak] > 0.0
+        assert all(
+            decay[i] >= decay[i + 1] - 1e-12 for i in range(peak, len(decay) - 1)
+        )
+        assert decay[-1] == 0.0
         assert scenario._ego_ctrl_brake == 0.0  # noqa: SLF001
         assert ego._control.brake == 0.0  # noqa: SLF001
         assert all(v >= 0.0 for v in decay)

@@ -601,10 +601,12 @@ class TestMotionAndBehaviors:
             )
         )
         ego = MockActor("vehicle.hunter_se")
+        # V3.12.9：触发距离按车速动态缩放，本用例自车给 1m/s
+        ego._velocity = MockVector3D(1.0, 0.0, 0.0)  # noqa: SLF001
         scenario._ego = ego  # noqa: SLF001
         scenario._ego_spawn = SpawnPoint(x=548.6, y=37.2, z=0.3, yaw_deg=0.0)  # noqa: SLF001
 
-        # 自车相距 60m（>15m 触发距离）：行人保持在出生点，绝不 set_transform
+        # 自车相距 60m（>> 动态触发距离 4.0m）：行人保持在出生点，绝不 set_transform
         ego._transform = MockTransform(  # noqa: SLF001
             MockLocation(488.6, 37.2, 0.3), MockRotation(yaw=0.0)
         )
@@ -612,7 +614,9 @@ class TestMotionAndBehaviors:
         assert walker.set_calls == []
         assert scenario._scripted_walkers[0].waiting is True  # noqa: SLF001
 
-        # 自车接近到 6m（<15m）：时机到，切窜入速度（4.5×0.5=2.25m）沿 +y 冲出
+        # 自车 2m/s 接近到 6m：动态触发距离 = 2.0×cross_time×0.8+1.0 ≈ 6.97m > 6m，
+        # 时机到，切窜入速度（4.5×0.5=2.25m）沿 +y 冲出
+        ego._velocity = MockVector3D(2.0, 0.0, 0.0)  # noqa: SLF001
         ego._transform = MockTransform(  # noqa: SLF001
             MockLocation(542.6, 37.2, 0.3), MockRotation(yaw=0.0)
         )

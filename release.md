@@ -6299,3 +6299,64 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - SIL 判据阈值（偏道 2.0m、终航点 3.0m、进度下限 20%）为保守初值，需真 SIL 实跑标定后固化。
 - 车端 `colcon build --packages-select sil_bridge_agent auto_mission` 与真 SIL 实机复测待 Jetson（本机 Windows 无 ROS2）。
 - 行覆盖率与 `mypy strict` 未在 V3.12.8 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。
+
+## V3.12.9 — 真 SIL「走一步停一步」与「行人过后胡乱行驶」全量修复（sim 滞后连续确认 + 纵向反馈低通/油门刹车互斥 + 场景语义对齐）
+
+**发布日期**：2026-12-24
+**版本定位**：真 SIL 闭环问题修复（patch，版本 3.12.8 → 3.12.9）。针对 2026-12-24 现场真 SIL 复测 6 条反馈（走一步停一步 / 行人通过后胡乱行驶 / 两端场景语义脱节），无契约破坏、无新增必需环境变量；配套 HunterEdge V0.5.6 / HunterCore V1.30.6。
+
+### 一、定性（现场日志取证）
+
+- **仿真端 1827 行日志**（`sim-20261224091013-a468561a` / `scene=002e8a81-d062-4e82-8e6f-4dbabeabe73b` / Town06 / 16 航点 / `cruise_max_speed=1.0`）：同一轮内 `EdgeLink` 控制状态 `active -> sim_lag` 达到 **148 次**——每次 `abs(sim_time - last_control_sim_ts) > 1000ms` 即判 stale，看门狗将控制切为 `PAUSED/edge_control_sim_stale` 并强刹，恢复后车端再次加速，形成「加速→刹车→减速→再加速」循环，即「走一步停一步」的直接诱因；同时 5 条传感器流均有收有发（点云 5.7Hz / 彩色图 2.3Hz / 深度 1.1Hz / IMU 27.4Hz / 真值 19.1Hz）、`/cmd_vel` 19.996Hz，说明并非链路断流。
+- **车端 `hunter_sil_up.sh` 日志**：`sil_bridge_node` 巡检间隔 `9.4s / 8.3s / 38.4s / 27.5s` 抖动、`巡检 #382~#386` 增长缓慢 → 消费线程被 lidar/rgb/depth 重流的 decode+publish 阻塞；控制回传帧 `sim_ts` 透传的是「最近消费到的上行 `sim_ts`」（`_last_sim_ts`），消费批节使其周期性冻结在 1000ms 滞后阈值边缘，直接触发仿真端 `sim_lag` 首判。
+- **行人通过后「胡乱行驶」**：`sudden_cross` 触发距离固定 6m 与低速自车不匹配（低速不接近、绕圈后重复触发）；`EventDetector` 场景事件每 tick 可重复触发；车端 `auto_mission` 完成态被重复 `start_mapping_cruise` 重启或不可达航点死锁在最小转弯圆内原地打转。
+
+### 二、变更
+
+1. **sim 滞后连续确认（`common/models.py` / `cloud/edge_link.py`）**：
+   - `EdgeLinkSettings` 新增 `sim_lag_confirm_s: float = Field(1.0, ge=0.0, le=10.0)`（env `EDGE_LINK_SIM_LAG_CONFIRM_S`），描述含现场 148 次误刹背景；`EdgeLinkRuntime` 新增 `_sim_lag_over_since: Optional[float]`（墙钟起点）。
+   - `_sim_lag_exceeded_locked` 改为连续确认：`abs(sim_time - last_control_sim_ts) > limit_ms/1000` 持续不足 `sim_lag_confirm_s` 时返回 `False`（不置 `_lag_tripped_any`）；超限回落 / 暂停恢复宽限 / 不可判（`limit_ms<=0` 或时钟未知）时复位计时；`0` 回旧即时判行为。
+2. **纵向控制反馈低通 + 油门/刹车互斥（`scene_runner/builtin_scenario.py`）**：
+   - 真 SIL 边控 `_apply_edge_control` 速度反馈加一阶低通 `_EDGE_SPEED_FEEDBACK_ALPHA = 0.4`（CARLA 投影速度 0.24~1.17m/s 噪声直进 P 环造成油门/刹车抖动）；stale 时 `_edge_speed_filt` 归 `_EGO_BRAKE_HOLD` 口径。
+   - EMA 后油门/刹车互斥：目标制动时清油门残留、目标驱动时清刹车残留（防双通道叠加）；`_EGO_CTRL_BRAKE_SNAP_EPS = 3e-2` 保留。
+3. **场景语义对齐（`scene_runner/builtin_scenario.py` / `scene_runner/event_detector.py`）**：
+   - `sudden_cross` 触发距离由固定 6m 改为 `max(4.0, min(20.0, ego_speed * cross_time * 0.8 + 1.0))`（按自车车速与横穿时长动态对齐）。
+   - `EventDetector` 场景事件单次锁存：同 `event_id` 条件满足后记入 `_scene_triggered` 仅触发一次，`reset()` 清空重武装（防行人通过后绕圈重复触发 `sudden_cross` 致车辆反复变向）。
+4. **测试（2152 → 2163 passed）**：
+   - 新增 `tests/test_v3129_sil_loop_fixes.py` 11 项：`TestSimLagConfirm`（默认 1.0 / 短时超限不 stale / 持续确认才 stale 且 `status_override()==("PAUSED","edge_control_sim_stale")` / 回落复位 / `0` 回旧行为）、`TestEdgeLongitudinalControl`（反馈低通首拍/次拍与 stale 归零、油门刹车互斥）、`TestSceneTriggerSingleShot`（条件回落不复触发 / `reset()` 重武装 / 不同 `event_id` 独立各触一次）。
+   - 既有适配：`test_v3110_clock_contract.py` 两处、`test_v3125_edge_trace.py` 一处显式 `sim_lag_confirm_s=0.0` 保留旧即时判语义；`test_v3127_brake_ema_snap.py` 衰减断言改为峰值后单调衰减且最终归零；`test_builtin_scenario.py` `sudden_cross` 用例补 ego 车速。
+
+### 三、验证
+
+- HunterSim：`pytest tests -q --ignore=tests\performance` → **2163 passed**（V3.12.8 基线 2152 + 11 新增）；`ruff check --select E,F,W --line-length 120` 改动/新增文件 0 告警。
+- HunterEdge 配套（V0.5.6）：sil_bridge `251 passed`（基线 246 + 5 新增 `async_heavy_publish`）、hunter_bringup `4 passed`、ruff 0 告警。
+- HunterCore 配套（V1.30.6）：无契约/DDL 变更，`scripts/verify_data_layer.py` 复验口径不变（37 项通过）。
+
+### 四、部署
+
+- 仿真机：`git pull` → `uv pip install -e .`（`huntersim version` 应为 `3.12.9`）→ `huntersim down && huntersim up`；镜像 tag `hunter-sim:3.12.9`。无新增必需 `.env` 变量；`sim_lag_confirm_s` 默认 1.0s，可按需在 `.env` 设 `EDGE_LINK_SIM_LAG_CONFIRM_S`（0~10，0=旧即时判）。
+- Jetson：同步 HunterEdge V0.5.6 后 `rm -rf build/auto_mission install/auto_mission && colcon build --symlink-install --packages-select sil_bridge_agent auto_mission`，确认 `sil_bridge_params.yaml` 含 `async_heavy_publish: true`，停旧进程后重跑 `bash src/hunter_bringup/scripts/hunter_sil_up.sh`。
+- 平台：无动作（HunterCore V1.30.6 无契约变更）。
+
+### 五、向后兼容与行为变化
+
+- 新增 1 个可选配置 `sim_lag_confirm_s`（默认 1.0s，旧 `.env` 不写亦可）；`0` 可恢复旧即时判语义用于对照。
+- 真有持续 sim 滞后（如车端卡死）时，stale 判定延迟至 `sim_lag_confirm_s` 后发生（默认 +1.0s 墙钟），`watchdog_age`（500ms 墙钟）与首帧控制超时不变；不建议将 `sim_lag_confirm_s` 设大于 2s。
+- 真 SIL 边控速度反馈低通后，第 1 拍直接使用实测速度、其后按 0.4 系数平滑（stale 时归零口径不变）；油门/刹车互斥只在二者同时有残留时清除另一通道。
+- `sudden_cross` 触发距离下限 4.0m、上限 20.0m；自车静止时与旧版 6m 不同（现为 4m），已有测试已适配。
+- 无新增/修改 Kafka 契约、无新增接口、无破坏性配置变更。
+
+### 六、文档同步
+
+- `pyproject.toml`：`version` 3.12.8 → **3.12.9**（`common/version.py::app_version()` 单一事实源，`/viz` 顶栏与 `huntersim version` 显示 3.12.9）。
+- `README.md`：当前版本 3.12.9、契约段补 V3.12.9、`EDGE_LINK_` 配置表补 `sim_lag_confirm_s`、测试基线 → 2163 passed。
+- `user_manual.md`：版本头 → V3.12.9；§5.17 补 V3.12.9 全量修复表。
+- `deployment_and_operations.md`：版本头 → V3.12.9；真 SIL 排障速查表补 V3.12.9 行；新增 `### V3.12.8 → V3.12.9` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.9；补充预期与故障速查表补 V3.12.9 条目。
+- `.env.example`：无新增必需环境变量，保持不变。
+
+### 七、遗留
+
+- 行覆盖率与 `mypy strict` 未在 V3.12.9 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。
+- 车端 `colcon build` 与真 SIL 实机复测待 Jetson（本机 Windows 无 ROS2/CARLA）。
+- SIL 判据阈值（偏道 2.0m、终航点 3.0m、进度下限 20%）仍为保守初值，待真 SIL 实跑标定后固化。

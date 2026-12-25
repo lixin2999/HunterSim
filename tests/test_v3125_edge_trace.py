@@ -192,7 +192,8 @@ class TestEdgeLinkStaleLog:
     ) -> None:
         clock = _Clock()
         link, _prod = _make_link(
-            clock, monkeypatch, ego=_Ego(), sim_lag_timeout_ms=1000
+            clock, monkeypatch, ego=_Ego(), sim_lag_timeout_ms=1000,
+            sim_lag_confirm_s=0.0,  # V3.12.9：本用例固定旧「超限即判」行为
         )
         link._handle_control(  # noqa: SLF001
             _control_frame(1, sim_ts=10.0, step_id=500)

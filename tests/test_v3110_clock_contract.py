@@ -297,7 +297,8 @@ class TestSimLagWatchdog:
     ) -> None:
         clock = _Clock()
         link, _prod = _make_link(
-            clock, monkeypatch, ego=_Ego(), sim_lag_timeout_ms=1000
+            clock, monkeypatch, ego=_Ego(), sim_lag_timeout_ms=1000,
+            sim_lag_confirm_s=0.0,  # V3.12.9：本用例固定旧「超限即判」行为
         )
         link._handle_control(_control_frame(1, sim_ts=10.0, step_id=500))  # noqa: SLF001
         # 墙钟几乎未动（age 远小于 watchdog_ms），但仿真时钟已滞后 1.5s
@@ -312,7 +313,8 @@ class TestSimLagWatchdog:
     ) -> None:
         clock = _Clock()
         link, _prod = _make_link(
-            clock, monkeypatch, ego=_Ego(), sim_lag_timeout_ms=1000
+            clock, monkeypatch, ego=_Ego(), sim_lag_timeout_ms=1000,
+            sim_lag_confirm_s=0.0,  # V3.12.9：本用例固定旧「超限即判」行为
         )
         link._handle_control(_control_frame(1, sim_ts=10.0))  # noqa: SLF001
         clock.advance(0.05)

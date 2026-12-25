@@ -113,6 +113,9 @@ class EventDetector:
         # 边沿触发闩锁：条件持续成立时仅在 False→True 跳变时上报一次，
         # 避免 50Hz 每 tick 重复产生同类事件导致评估计数失真
         self._latched: set[str] = set()
+        # V3.12.9：场景事件越沿单次锁存（触发一次后即使条件回落也不再重复上报，
+        #   避免车辆掉头/绕圈反复穿越触发区导致 trigger_reached 同一事件多次）。
+        self._scene_triggered: set[str] = set()
         self._prev_speed: float = 0.0
         self._prev_accel: float = 0.0
         self._collision_count: int = 0
@@ -374,9 +377,15 @@ class EventDetector:
             actual = _actual_value(trigger, metrics)
             if actual is None:
                 continue
+            key = f"definition:{definition.event_id}"
+            with self._lock:
+                if key in self._scene_triggered:
+                    continue
             hit = _compare(actual, trigger.comparator, trigger.value)
-            if not self._edge_latch(f"definition:{definition.event_id}", hit):
+            if not self._edge_latch(key, hit):
                 continue
+            with self._lock:
+                self._scene_triggered.add(key)
             fired.append(definition)
             self._emit(
                 DetectedEvent(
@@ -419,6 +428,7 @@ class EventDetector:
         with self._lock:
             self._detected.clear()
             self._latched.clear()
+            self._scene_triggered.clear()
         self._collision_count = 0
         self._target_reached = False
         self._timeout_emitted = False

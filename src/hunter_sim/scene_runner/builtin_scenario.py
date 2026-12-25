@@ -261,6 +261,11 @@ def _ego_event_brake_max_hold_s() -> float:
 #: 引起的悬架俯仰/侧倾阶跃（环视相机刚性挂自车，表现为画面抖动）。
 _EGO_CTRL_EMA_ALPHA = 0.35
 
+#: V3.12.9：真 SIL 纵向速度反馈一阶低通系数。CARLA 投影速度逐 tick 噪声大
+#: （实测同一指令 v=1.0 下 v_fwd 在 0.24~1.17 间摆动），直接用瞬时值做 P 环误差
+#: 会使油门/刹车目标逐 tick 翻转，叠加低通残留形成“加速→刹车→减速”震荡。
+_EDGE_SPEED_FEEDBACK_ALPHA = 0.4
+
 #: V3.12.7 / V3.12.8：低通刹车量的「松刹车」归零阈值。一阶低通按 alpha=0.35 衰减只会
 #: 渐近趋近 0（如 1e-13）而永不等于 0，而 CARLA 对任何 ``brake > 0`` 的输入都会压制
 #: 油门：残留尾数把自车钉死在原地（throttle≈0.84 却 v≈0），直到尾数逐 tick 乘
@@ -584,6 +589,8 @@ class BuiltinScenario(CustomScenarioBase):
         # V3.12.4：SIL 航点下发回调与本次生成结果（boot 帧 meta.waypoints）
         self._edge_link_waypoints_sink = edge_link_waypoints_sink
         self._sil_waypoints: list[dict[str, float]] = []
+        # V3.12.9：真 SIL 纵向速度反馈低通状态（与 setup 重置一致，防未 setup 路径 AttributeError）
+        self._edge_speed_filt: Optional[float] = None
         # 环视编码忙标志（回调线程只读；编码线程 try/finally 维护，忙时整帧跳过拷贝）
         self._overview_encoding: bool = False
         # 事件动作说明日志去重（V3.12.3：同 event/action 只打首次，避免逐 tick 刷屏）
@@ -866,6 +873,8 @@ class BuiltinScenario(CustomScenarioBase):
         # V3.11.0：外部控制态同步重置（重下发场景不得携带上一轮倒车锁存/计数）
         self._edge_reverse = False
         self._edge_watchdog_stale = False
+        # V3.12.9：真 SIL 纵向速度反馈低通状态（None=下一拍用实测值初始化）
+        self._edge_speed_filt: Optional[float] = None
         self._edge_control_frames = 0
         self._edge_stale_frames = 0
         self._edge_last_linear_x = 0.0
@@ -2700,6 +2709,15 @@ class BuiltinScenario(CustomScenarioBase):
         forward, _ = self._ego_axes()
         projected = self._projected_speed(self._ego, forward)
         current = projected if projected is not None else self._current_speed(self._ego)
+        # V3.12.9：纵向速度反馈一阶低通（平抑 CARLA 投影速度逐 tick 噪声，避免
+        #   油门/刹车目标高频翻转 → “走一步停一步”）；看门狗/倒车换挡判定仍用实测值。
+        if self._edge_speed_filt is None:
+            self._edge_speed_filt = current
+        else:
+            self._edge_speed_filt += _EDGE_SPEED_FEEDBACK_ALPHA * (
+                current - self._edge_speed_filt
+            )
+        feedback = self._edge_speed_filt
         if stale:
             self._edge_stale_frames += 1
             if not self._edge_watchdog_stale:
@@ -2712,12 +2730,14 @@ class BuiltinScenario(CustomScenarioBase):
             # 刹停期间清空物理卡滞判定，避免控制恢复后被旧 latch 冻住
             self._ego_phys_stuck_since_s = 0.0
             self._ego_phys_stuck_warned = False
+            # 刹停期间反馈跟踪实测（恢复时不被旧滤波值拖回）
+            self._edge_speed_filt = current
         else:
             if self._edge_watchdog_stale:
                 logger.info("edge_control_recovered: 控制帧恢复，继续执行 /cmd_vel")
             self._edge_watchdog_stale = False
             throttle, brake, steer = self._edge_twist_to_control(
-                linear_x, angular_z, current
+                linear_x, angular_z, feedback
             )
             # V3.12.3：真 SIL 路径的物理卡滞仅留诊断（不改变被测系统的控制输出）
             self._diagnose_edge_physical_stuck(throttle, steer, current)
@@ -2731,6 +2751,14 @@ class BuiltinScenario(CustomScenarioBase):
             self._ego_ctrl_throttle += alpha * (throttle - self._ego_ctrl_throttle)
             self._ego_ctrl_brake += alpha * (brake - self._ego_ctrl_brake)
             self._ego_ctrl_steer += alpha * (steer - self._ego_ctrl_steer)
+            # V3.12.9：纵向油门/刹车互斥——EMA 低通会让两条通道同时残留正值，
+            #   CARLA 中任何 brake>0 都会压制油门，形成「踩油门被刹车压住→减速→
+            #   超调刹车→再给油门」的周期性蠕动振荡（现场 trace tgt t/b 逐拍翻转）。
+            #   目标为制动时清掉油门残留；目标为驱动时清掉刹车残留。
+            if brake > 0.0:
+                self._ego_ctrl_throttle = 0.0
+            elif throttle > 0.0:
+                self._ego_ctrl_brake = 0.0
             if self._ego_ctrl_brake < _EGO_CTRL_BRAKE_SNAP_EPS:
                 # V3.12.7：EMA 渐近尾巴（即使 1e-13）在 CARLA 仍算「踩了刹车」
                 # 并压制油门 → 必须精确归零，否则周期性钉死（详见常量注释）
@@ -4023,7 +4051,22 @@ class BuiltinScenario(CustomScenarioBase):
                         ego_pose.x - float(location.x),
                         ego_pose.y - float(location.y),
                     )
-                    if gap > walker.trigger_distance_m:
+                    # V3.12.9：触发距离按自车速度×横穿时长对齐。旧固定 15m 对 1m/s 的
+                    #   SIL 巡航过早：行人 4.5m/s 横穿 20m 仅 4.4s 就穿完，而车要 40+ s
+                    #   才到横穿点（“行人早走了，车才到”）；逆行/掉头又反复穿越触发区
+                    #   使事件重复触发。目标：车到达横穿线时行人正走到路中 → 自车感知
+                    #   能看见并让行。
+                    cross_dist = math.hypot(
+                        walker.destination[0] - float(location.x),
+                        walker.destination[1] - float(location.y),
+                    )
+                    dash_speed = (
+                        walker.dash_speed_ms if walker.dash_speed_ms > 0 else walker.speed_ms
+                    )
+                    cross_time = cross_dist / max(float(dash_speed), 0.5)
+                    ego_speed = abs(self._current_speed(self._ego))
+                    trigger_m = max(4.0, min(20.0, ego_speed * cross_time * 0.8 + 1.0))
+                    if gap > trigger_m:
                         continue  # 自车尚远，保持在路缘等待
                     walker.waiting = False  # 时机已到，发起快速窜入
                 dx = walker.destination[0] - float(location.x)

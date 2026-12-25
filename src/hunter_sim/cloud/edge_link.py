@@ -319,6 +319,8 @@ class EdgeLinkRuntime:
         self._clock_stall_max_ms = 0.0
         self._clock_regressed = False
         self._lag_tripped_any = False
+        # V3.12.9：sim_lag 超限连续计时起点（墙钟秒，None=当前未超限）
+        self._sim_lag_over_since: Optional[float] = None
         # V3.12.1：冻结快照（H3）、最后 tick 墙钟（M1/H3）、暂停恢复宽限（M1）、
         # 看门狗刹停留痕（M1）、车端回传质量快照（H2）
         self._final_quality: Optional[dict[str, Any]] = None
@@ -918,21 +920,35 @@ class EdgeLinkRuntime:
         任一仿真时钟未知（旧版车端不带 sim_ts / tick 未广播时钟）或
         ``sim_lag_timeout_ms=0`` 时跳过判据，保持存量行为。
         V3.12.1（M1）：暂停恢复宽限期内跳过判据（暂停不是车端滞后）。
+        V3.12.9：超阈需连续持续 ``sim_lag_confirm_s``（默认 1.0s 墙钟）才判 stale——
+        控制帧 sim_ts 由车端透传「最近消费到的上行 sim_ts」，消费峰谷/网络抖动会让
+        它周期性短时落到 1000ms 阈值边缘；旧实现首判即刹停（2026-12-24 现场整轮
+        148 次 active->sim_lag，车辆周期性被刹停 → “走一步停一步”）。
         """
         if now is None:
             now = time.time()
         if self._resume_grace_until is not None and now < self._resume_grace_until:
+            self._sim_lag_over_since = None
             return False
         limit_ms = self._edge_settings.sim_lag_timeout_ms
         if limit_ms <= 0 or self._sim_time is None or self._last_control_sim_ts is None:
+            self._sim_lag_over_since = None
             return False
         # V3.12.8：取绝对偏差——车端控制帧 sim_ts 超前当前 sim_time（时钟口径错位/混钟）
         # 同样是链路时序异常，旧实现只判正值会使负滞后永不触发、看门狗形同虚设。
-        tripped = abs(self._sim_time - self._last_control_sim_ts) > limit_ms / 1000.0
-        if tripped:
-            # V3.12.0：留痕供 data_quality 判 control_starved/clock_stalled
-            self._lag_tripped_any = True
-        return tripped
+        over = abs(self._sim_time - self._last_control_sim_ts) > limit_ms / 1000.0
+        if not over:
+            self._sim_lag_over_since = None
+            return False
+        if self._sim_lag_over_since is None:
+            self._sim_lag_over_since = now
+        confirm = float(getattr(self._edge_settings, "sim_lag_confirm_s", 0.0) or 0.0)
+        if confirm > 0.0 and (now - self._sim_lag_over_since) < confirm:
+            # 超限仍在确认窗口内：不判 stale（也不计入质量标记）
+            return False
+        # V3.12.0：留痕供 data_quality 判 control_starved/clock_stalled
+        self._lag_tripped_any = True
+        return True
 
     def _track_clock_locked(self, sim_time: Optional[float], now: float) -> None:
         """跟踪仿真时钟推进/停滞/倒退（调用方持锁，V3.12.0）。
