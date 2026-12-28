@@ -757,6 +757,22 @@ class EvaluationEngine:
                     if desired_speed_ms is not None and float(desired_speed_ms) > 0.0
                     else None
                 )
+                # V3.12.11：航点路线按 SIL 设计巡航速度（cruise_speed_ms，默认 1.0）×
+                # 内部推进节奏系数（2×）规划，而 desired_speed_ms 取场景 initial_speed
+                # （现场 3.0 m/s）。「终航点必达」判据覆盖速度取两者较小值：否则按
+                # 3.0 m/s 折算会把按巡航速度严谨规划的长路线误判成「必须在终点」。
+                cover_speed = expected_speed
+                try:
+                    cruise_raw = sil.get("cruise_speed_ms")
+                    if cruise_raw is not None and float(cruise_raw) > 0.0:
+                        cruise_speed = float(cruise_raw)
+                        cover_speed = (
+                            min(expected_speed, cruise_speed)
+                            if expected_speed is not None
+                            else cruise_speed
+                        )
+                except (TypeError, ValueError):
+                    cover_speed = expected_speed
                 # 进度下限：时长期望里程的 20%（容忍合法待行/避让，拦截原地画龙/卡死）
                 min_progress = max(3.0, 0.02 * route_len)
                 if expected_speed is not None and scene_duration_s > 0.0:
@@ -769,9 +785,9 @@ class EvaluationEngine:
                     sil_reasons.append("sil_route_not_progressed")
                 if (
                     completed
-                    and expected_speed is not None
+                    and cover_speed is not None
                     and route_len > 0.0
-                    and route_len <= expected_speed * float(scene_duration_s) * 0.8
+                    and route_len <= cover_speed * float(scene_duration_s) * 0.8
                     and not bool(sil.get("completed_route", False))
                 ):
                     final_dist = sil.get("final_waypoint_distance_m")

@@ -1,7 +1,7 @@
 """V3.12.8 真 SIL 加固专项单测。
 
 覆盖本轮异常分析报告 §6 的修复点：
-- 版本单一事实源：``app_version()`` 与 ``/viz/api/status.version`` 同为 3.12.8，
+- 版本单一事实源：``app_version()`` 与 ``/viz/api/status.version`` 与 ``pyproject.toml`` 一致（当前 3.12.11），
   且 status 骨架含 ``platform.sim_data`` 零值字段；
 - 日志按 run 隔离：启动时归档旧日志、空文件/不存在不归档、只保留
   ``backup_count`` 份归档；
@@ -51,13 +51,13 @@ _LOGGER = "hunter_sim.cloud.sim_data_producer"
 
 class TestVersionSingleSource:
     def test_app_version_matches_expected_release(self) -> None:
-        assert app_version() == "3.12.8"
+        assert app_version() == "3.12.11"
 
     def test_viz_status_exposes_version_and_sim_data_skeleton(self) -> None:
-        """服务替身缺 runtime_status 时，骨架仍给出 3.12.8 与 sim_data 零值。"""
+        """服务替身缺 runtime_status 时，骨架仍给出当前发布版本与 sim_data 零值。"""
         with TestClient(create_app(service=SimpleNamespace())) as client:
             body = client.get("/viz/api/status").json()
-        assert body["version"] == "3.12.8"
+        assert body["version"] == "3.12.11"
         assert body["platform"]["sim_data"] == {
             "enabled": False,
             "send_errors": 0,

@@ -6360,3 +6360,126 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - 行覆盖率与 `mypy strict` 未在 V3.12.9 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。
 - 车端 `colcon build` 与真 SIL 实机复测待 Jetson（本机 Windows 无 ROS2/CARLA）。
 - SIL 判据阈值（偏道 2.0m、终航点 3.0m、进度下限 20%）仍为保守初值，待真 SIL 实跑标定后固化。
+
+## V3.12.10 — 真 SIL 现场复测修复：纵向速度环改 PI 伺服 + SIL 航点按场景时长自适应覆盖
+
+**发布日期**：2026-12-25
+**版本定位**：真 SIL 闭环问题修复（patch，版本 3.12.9 → 3.12.10）。针对 2026-12-25 现场真 SIL 复测反馈（持续加减速/走走停停/不停左右转、行人穿过后一直停在原地、控制权归属复核），无契约破坏、无新增必需环境变量；配套 HunterEdge V0.5.8 / HunterCore V1.30.6（无变更）。
+
+### 一、定性（现场车端日志取证 + 代码/单测复现）
+
+- **车端 `hunter_sil_up.sh` 日志**（`sim_id=sim-20261225014042-5057cec8` / `scene=002e8a81-d062-4e82-8e6f-4dbabeabe73b` / Town06 / 16 航点 / `cruise_max_speed=1.0`）：③a 自动巡航已启动；④ `/cmd_vel` `average rate: 20.031`；⑦ 五条上行流均有收有发（点云 2.8Hz 收 / 0.2Hz 发、IMU 13.2Hz、自车真值 9.2Hz）、下行 `/cmd_vel→edge_control` 会话建立后 30s 内累计 10→613 帧（≈20Hz）；后段 `巡检 #180` 后转为「无会话（可见 65 轮）」即场景时长结束后的正常待命。→ 链路/控制回传均非故障。
+- ⑦ 采样窗口首组「下行 帧=10(1.0Hz) 末值 v=0.00 ω=0.00」是巡航尚未启动时的待命心跳（车端 `mapping_idle_cmd_hz_` 1Hz 零速保活），非下行节流。
+- **「持续加减速 / 走走停停 / 不停左右转」根因**：真 SIL 边控纵向映射 V3.8.0 起为「纯 P + 死区 + 单通道离散刹车」（`throttle = ff + Kp*err`，超速即按 `GAIN` 整拍硬刹、刹车清油门后又掉速再猛加）；在低阻 plant（`ff` 在 1 m/s 仍净加速）下形成自激极限环——单测用一阶 plant 复现旧实现 `v` 在 0.26~1.20 m/s 间摆动、油门/刹车交替脉冲；低速时该环与横向 P 控制耦合，表现为车辆左右摆头。（本轮仿真端日志未附，定性以车端日志 + 单测复现为准。）
+- **「行人穿过后一直停在原地」根因**：SIL 航点旧固定 16 点×4m=64m；218s 场景实际 sim 时钟约 64s 即抵达末点 → 车端 `auto_mission` 判定 `cruise_completed` 并停发非零速，此后即便行人已离开行驶路径也不会再恢复巡航。
+- **控制权归属复核（现场第 5 条）**：`_configure_ego_motion` 在 `_control_driver` 非空时强制 `set_autopilot(False)` 并跳过初始速度配置；`_apply_scene_event_actions` / `_apply_ego_speed_change` 在 SIL 下记 `deferred_to_edge_control` 不接管；自车唯一控制源为车端 `/cmd_vel`，仿真端只做 v/ω → throttle/brake/steer 的执行器换算（plant）与场景/航点/车辆状态上行（V3.9.3 起已如此，本版维持）。
+
+### 二、变更
+
+1. **纵向 PI 速度伺服（`scene_runner/builtin_scenario.py` `_edge_twist_to_control` / `_apply_edge_control`）**：
+   - 新增 `_EDGE_SPEED_KP = 0.35`（旧 0.6）、`_EDGE_SPEED_KI = 0.3`、`_EDGE_SPEED_I_MAX = 0.85`、`_EDGE_DEFAULT_DT_S = 0.02`；`drive = _EGO_SPEED_FEEDFORWARD + Kp*err + I`（`err = target - v_measured`）。
+   - `drive >= 0` 给油门、`drive < 0` 给**连续**刹车 `brake = _EGO_BRAKE_GAIN * (-drive) / Kp`（替代旧「超死区即整拍 GAIN 刹车」），稳态小超速不再硬刹；油门/刹车顶满（`throttle>=1` / `brake>=1`）时停止积分（抗饱和）；积分下限 `-_EGO_SPEED_FEEDFORWARD`（保证稳态油门不被 I 项压成 0）。
+   - 零指令清积分并保持 `_EGO_BRAKE_HOLD`；倒挡（`linear_x < 0`）换挡清积分；看门狗 stale 清积分；`_last_edge_dt` 取 `delta_seconds` 并夹到 `[0.005, 0.2]`（兼容 `frame/tick≈2` 的物理 dt 翻倍工况）。
+2. **SIL 航点按场景时长自适应覆盖（`_sil_waypoint_plan` / `_generate_lane_waypoints`）**：
+   - 目标路线 `max(64.0, duration_seconds * 1.0 * 0.85)`；点数 `clamp(ceil(route / 8.0), 8, 32)`（受契约 `meta.waypoints` `maxItems=32` 约束）；步长 `route / count` 并钳到 `[2.0, 10.0]` m；异常时长（`<=0` / `NaN`）回落 64m 兜底。
+   - 218s 场景产出 **24 点 × 7.72m（≈185m）**，取代旧固定 16×4m=64m；`_generate_lane_waypoints` 改用 plan 的 count/step（旧常量名 `_SIL_WAYPOINT_STEP_M=4.0` / `_SIL_WAYPOINT_COUNT=16` 保留兼容）。
+3. **测试（2163 → 2188 passed）**：
+   - 新增 `tests/test_v31210_sil_drive_fixes.py` 25 项：PI 闭环收敛（3 组 plant 参数含近零阻力与 dt=0.04，稳态无刹车脉冲、逐拍 Δv<0.2、积分学出真实稳态油门）、目标阶跃（1.0→0.5→0.0→1.0）与外部掉速扰动恢复、积分抗饱和上下限、零指令/换挡/stale 清积分、参数守护；航点规划随时长缩放（218s→24 点）、短场景兜底、契约上限钳位（400s→32 点×10m）、任意时长边界、非法时长回退、旧常量名保留、`_generate_lane_waypoints` 按 plan 步长/点数生成。
+   - 适配：`tests/test_v3127_brake_ema_snap.py` 刹车衰减断言改为连续比例输出口径；`tests/test_v3128_sil_hardening.py` 版本断言与 docstring 同步当前发布版本。
+
+### 三、验证
+
+- 专项 `pytest tests/test_v31210_sil_drive_fixes.py tests/test_v3127_brake_ema_snap.py -q`：**30 passed**。
+- 全量 `pytest tests -q --ignore=tests\performance`：**2188 passed**（V3.12.9 基线 2163 + 25 新增）。
+- 车端配套（HunterEdge V0.5.8）：`sil_bridge_agent` **252 passed**（基线 251 + 低延迟 fetch 断言 1 项）。
+
+### 四、部署
+
+- 仿真机：`git pull` → `uv pip install -e .`（`huntersim version` 应为 `3.12.10`）→ `huntersim down && huntersim up`；镜像 tag `hunter-sim:3.12.10`。无新增必需 `.env` 变量。
+- Jetson：同步 HunterEdge V0.5.8 后 `rm -rf build/auto_mission install/auto_mission && colcon build --symlink-install --packages-select sil_bridge_agent auto_mission`，确认 `sil_bridge_params.yaml` 含 `async_heavy_publish: true`，停旧进程后重跑 `bash src/hunter_bringup/scripts/hunter_sil_up.sh`。
+- 平台：无动作（HunterCore V1.30.6 无契约变更）。
+
+### 五、向后兼容与行为变化
+
+- 纵向控制：`drive<0` 时刹车为连续比例（不再整拍 `GAIN` 硬刹），积分下限 `-ff`；stale 看门狗保持 `_EGO_BRAKE_HOLD=0.3` 不经低通，不变。
+- SIL 航点：点数/步长随场景时长变化（218s → 24×7.72m；30s 及以下 → 8×8m=64m，总覆盖与旧 16×4m 相同、点距放宽）；`meta.waypoints` 信封结构与 `maxItems=32` 契约不变。
+- 无新增/修改 Kafka 契约、无新增接口与必需环境变量；旧车端/平台兼容。
+
+### 六、文档同步
+
+- `pyproject.toml`：`version` 3.12.9 → **3.12.10**（`common/version.py::app_version()` 单一事实源）。
+- `README.md`：当前版本 3.12.10、补丁清单追加 V3.12.10 要点、契约段补 V3.12.10、测试基线 → 2188 passed。
+- `user_manual.md`：版本头 → V3.12.10；§5.17 补 V3.12.10 表。
+- `deployment_and_operations.md`：版本头 → V3.12.10；真 SIL 排障速查表补 V3.12.10 行；新增 `### V3.12.9 → V3.12.10` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.10；补充预期与故障速查表补 V3.12.10 条目。
+- `.env.example`：无新增环境变量，保持不变。
+
+### 七、遗留
+
+- 行覆盖率与 `mypy strict` 未在 V3.12.10 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。
+- 车端 `colcon build` 与真 SIL 实机复测待 Jetson（本机 Windows 无 ROS2/CARLA）。
+- SIL 判据阈值（偏道 2.0m、终航点 3.0m、进度下限 20%）仍为保守初值，待真 SIL 实跑标定后固化。
+
+## V3.12.11 — 仿真端日志复核：SIL 航点按内部推进节奏系数覆盖整段时长 + 评估终航点判据按巡航速度修正
+
+**发布日期**：2026-12-25
+**版本定位**：真 SIL 闭环问题修复（patch，版本 3.12.10 → 3.12.11）。针对 2026-12-25 现场真 SIL 复测反馈补齐的仿真端日志（`sim-20261225014042-5057cec8` / `scene=002e8a81-d062-4e82-8e6f-4dbabeabe73b` / Town06 / 1249 行，1093 条 `edge_tick_trace`；为 V3.12.10 上线前的 V3.12.9 现场）进行逐条量化核验，确认前 5 条反馈的根因判定，并修复新暴露的长场景提前到点缺口；无契约破坏、无新增必需环境变量；配套 HunterEdge V0.5.8 / HunterCore V1.30.6（无变更）。
+
+### 一、仿真端日志核验结论
+
+- **链路与看门狗**：巡航窗口（sim 22.78~64.78 s，211 条 trace）`stale=True` **0 次**、控制帧龄平均 0.41 s / 最大 1.22 s → 行驶中「走走停停」**不是**链路断流或看门狗强刹所致；5 次 `EdgeLink 控制断流`（含 sim_lag 15.02 / 2.00 / 2.02 / 1.90）与 6 次 `edge_control_watchdog` 全在起步等待段与停车尾段。
+- **① 持续加减速 / 左右转向根因确认**：车端 `cmd_vel.v` 在 211 样本中 `v>=0.95` 156 次、`0.5~0.95` 23 次、`<0.5` 29 次（含 3 次 0）——约每 4 m 被压低一次（0.35~0.73）并伴随切点零速一拍（sim 41.98 / 48.98 / 61.98）；仿真端旧纯 P 环实测 `v` 0.00~1.20 m/s 摆动、`throttle≈0.84`；横向 `cmd_w` 符号翻转 23 次、切点后 ±0.13~0.25 尖峰、yaw −13.4°~+14.3°、y 漂移 0.66 m。→ V3.12.10（纵向 PI 伺服 + 航点按时长自适应）与 HunterEdge V0.5.8（切点不停车 / 仅末点减速 / D 项限幅）对症。
+- **② 行人穿过后静止根因确认**：车辆在 sim 64.78（墙钟 09:42:53）到达末航点 (567.56,41.70) 的 0.23 m 内（`x=567.21`）→ 车端判定 `cruise_completed` 停发非零速，此后 153.8 s（约 70% 场景时长）静止；日志 `sil_waypoints_ready … count=16 last=(567.56,41.70)` 无 `plan=` 字段 → 确认是修复前 V3.12.9 的固定 16×4m=64m 航点。行人接触（actor 664，`gap=1.48m ≤ 1.50m`，`impulse=0.0`）发生在 09:42:27（sim≈51，伴随 `cv=0.37` 减速），早于停车约 26 s 墙钟 → 时间巧合而非因果。
+- **⑤ 控制权归属符合要求**：日志 `ego_drive_mode=external_edge_control`、`post_tick_controls_reapplied: ego=[autopilot=off] tm_participants=0`、`Scene action semantics: expectation_only`、`deferred_to_edge_control: event=ev-1 action=brake` → 全程仅车端 `/cmd_vel` 驱动自车，仿真端只上行场景/车辆状态；`EdgeLink runtime stopped: control_received=3118 steps=10930`。
+- **新发现缺口（本版修复）**：日志 14 条 `CARLA world frame advanced by 2 per tick`（tick=1 frame=8531543 → tick=9855 frame=8551251，9855 tick 推进 19708 帧，**全程严格 2.00**），trace「位移速率 / 指令速度」中位 **2.04**（巡航均速 0.74 m/s → 1.52 m/s_sim）→ CARLA 物理推进 ≈2× 场景时钟。V3.12.10 的 218s→185m 路线在该节奏下约 sim 93~122 s（43%~56% 时长）即耗尽，② 仍会复发。全 `src` 仅 `scene_runner_service.py:897` 一处 `self._world.tick()`、日志仅一个 `SceneRunner-002e8a81-…` 线程 → 第二 tick 源不在本进程，根因未闭环（列遗留）。
+- 其他信号：`_check_world_frame_advance`（delta≠1 限频 WARNING）工作正常；`Overview encode slow: 132~162 ms/frame`；`animal_asset_missing` 降级 walker、`speed_out_of_range:5`、`ego_blueprint_degraded`、`initial_speed=3.0 m/s 仅作评估期望`。
+
+### 二、变更
+
+1. **SIL 航点按内部推进节奏系数覆盖整段时长（`scene_runner/builtin_scenario.py`）**：
+   - 新增 `_SIL_WAYPOINT_PACE_FACTOR = 2.0`（内部推进节奏系数，对应 `frame/tick≈2` 的物理推进 2×）；`_SIL_WAYPOINT_DURATION_FRACTION` 0.85 → **1.0**；`_SIL_WAYPOINT_MAX_STEP_M` 10.0 → **16.0**。
+   - `_sil_waypoint_plan()`：`target_m = max(64.0, duration × 1.0 × 1.0 × 2.0)`；`count = clamp(ceil(target/8), 8, 32)`；`step = target/count` 钳 `[2.0, 16.0]`。218s 场景 → **32 点 × 13.625 m ≈ 436 m**（旧 16×4m=64m / V3.12.10 24×7.72m≈185m）；短场景（20s / 30s）仍落 64m 下限 → 8×8m；在 1× 与 2× 节奏下长场景都不提前停死；契约 32 点 × 16m 覆盖 2× 节奏 ≤256 s 场景。
+   - `_publish_sil_waypoints` 日志 `plan=(count=%d,step=%.1fm,duration=%.0fs,pace=%.1f)` 增 `pace=` 字段。
+2. **评估「终航点必达」判据按巡航速度修正（`eval_service/evaluation_engine.py`）**：
+   - `sil_completion_snapshot()` 末尾新增 `cruise_speed_ms = _SIL_WAYPOINT_DESIGN_SPEED_MS`（1.0）；
+   - `evaluate_scene` 内新增 `cover_speed = min(desired_speed_ms, cruise_speed_ms)`（`desired_speed_ms` 取场景 `initial_speed`，现场 3.0 m/s，远高于车端巡航 1.0；无 `cruise_speed_ms` 回退 `expected_speed`，非法值容错）；`sil_waypoints_not_completed` 条件中的覆盖速度由 `expected_speed` 改为 `cover_speed`（不改阈值本身）——否则 436 m 长路线按 3.0×218×0.8=523.2 m 会被误判成「必须在终点」。
+3. **测试（2188 → 2203 passed）**：
+   - 新增 `tests/test_v31211_sil_waypoint_pace.py` 15 项：节奏常量守护、218s 满时长 2× 节奏规划（count=32 / step≈13.625 / 覆盖 ≥ 436m）、100s 中等场景（25×8m）、20s 短场景下限 8×8m、5 组时长覆盖不缩水（10/30/60/120/218s）、快照暴露 `cruise_speed_ms`、`route 436 + cruise_speed_ms=1.0` 不误报、无该字段保持旧判据仍报、`cruise_speed > desired` 取 min、短路线仍要求到终点、`completed_route` 仍通过。
+   - 适配：`tests/test_v31210_sil_drive_fixes.py` 4 处断言/注释按 pace 口径更新（218s → 32×13.625、400s → 16m 钳位）；`tests/test_v3128_sil_hardening.py` 版本断言与 docstring → 3.12.11。
+
+### 三、验证
+
+- 专项 `pytest tests/test_v31211_sil_waypoint_pace.py tests/test_v31210_sil_drive_fixes.py tests/test_v3128_sil_hardening.py -q`：**60 passed**。
+- 全量 `pytest tests -q --ignore=tests\performance`：**2203 passed**（V3.12.10 基线 2188 + 15 新增）。
+- 车端/平台：HunterEdge V0.5.8、HunterCore V1.30.6 无需变更。
+
+### 四、部署
+
+- 仿真机：`git pull` → `uv pip install -e .`（`huntersim version` 应为 `3.12.11`）→ `huntersim down && huntersim up`；镜像 tag `hunter-sim:3.12.11`。无新增必需 `.env` 变量。
+- Jetson：无动作（HunterEdge 保持 V0.5.8）。
+- 平台：无动作（HunterCore V1.30.6 无契约变更）。
+- 现场排查（遗留）：确认 CARLA 服务端是否有除 `huntersim` 外的第二个同步 tick 客户端（carla-ros-bridge / manual_control / 残留客户端），消除 `frame/tick=2`。
+
+### 五、向后兼容与行为变化
+
+- SIL 航点：点数/步长继续随时长变化（218s → 32×13.625m≈436m；≤20s 仍 64m 下限）；`meta.waypoints` 信封结构与 `maxItems=32` 契约不变。
+- SIL 判据：仅在快照带 `cruise_speed_ms` 且 `desired_speed_ms > cruise_speed_ms` 时覆盖速度取小值；阈值（偏道 2.0m、终航点 3.0m、进度下限 20%）不变；旧快照/无该字段保持旧行为。
+- 无新增/修改 Kafka 契约、无新增接口与必需环境变量；旧车端/平台兼容。
+
+### 六、文档同步
+
+- `pyproject.toml`：`version` 3.12.10 → **3.12.11**（`common/version.py::app_version()` 单一事实源）。
+- `README.md`：当前版本 3.12.11、契约/补丁段补 V3.12.11 要点。
+- `user_manual.md`：版本头 → V3.12.11；§5.17 补 V3.12.11 表（含测试 2203 passed）。
+- `deployment_and_operations.md`：版本头 → V3.12.11；新增 `### V3.12.10 → V3.12.11` 升级章节（日志核验结论、变更摘要、升级步骤、验收、回滚、遗留）。
+- `docs/单机部署指南.md`：版本头 → V3.12.11；补充预期补 V3.12.11 条目；故障速查表补 V3.12.11 行（含排查 CARLA 第二客户端提示）。
+- `.env.example`：无新增环境变量，保持不变。
+
+### 七、遗留
+
+- `frame/tick=2` 根因未闭环：全 `src` 仅一处 `world.tick()`、日志仅一个 runner 线程，第二 tick 源疑似 CARLA 服务端其它同步客户端，需现场排查；本版以 `_SIL_WAYPOINT_PACE_FACTOR=2.0` 兼容 2× 节奏。
+- 节奏系数为静态 2.0（按现场实测固化）；若服务端节奏恢复 1×，路线将在整段时长内走约一半后停（不影响安全，但场景尾段仍会泊车）——待 `frame/tick` 归一后再改回 1.0。
+- `maxItems=32` 契约上限下，2× 节奏 >256 s 的更长场景仍可能提前到点（需扩契约或分段航点）。
+- 行覆盖率与 `mypy strict` 未在 V3.12.11 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。
+- 车端 `colcon build` 与真 SIL 实机复测待 Jetson（本机 Windows 无 ROS2/CARLA）。
+- SIL 判据阈值（偏道 2.0m、终航点 3.0m、进度下限 20%）仍为保守初值，待真 SIL 实跑标定后固化。

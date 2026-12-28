@@ -190,11 +190,37 @@ _EGO_LANE_STEER_INTERVAL_S = 0.1
 #: ``next(step)`` 生成；步长/点数/间距约束对齐车端 gen_sil_waypoints.py。
 #: 20m×8 会跨过弯道（车端远航点纯 P 控制持续过调蛇行、最终卡滞），
 #: 改为 4m×16（共 64m，受契约 meta.waypoints maxItems=32 约束）。
-_SIL_WAYPOINT_STEP_M = 4.0
-_SIL_WAYPOINT_COUNT = 16
-_SIL_WAYPOINT_MIN_GAP_M = 2.0
+#: V3.12.10：固定 64m 覆盖不了长场景（现场 duration=218s：车在 sim≈64s 抵达末点后
+#:   车端置 cruise_completed 停发非零速，行人穿过后一直停在原地“不再动”）。
+#:   改为按场景时长自适应规划：路线覆盖 ≈ duration × 设计巡航速度 × 覆盖比例，
+#:   点数 clamp(ceil(路线/首选步长), 8, 32)（契约上限 32 不变），步长 = 路线/点数
+#:   并限制在 [相邻下限, 单步上限] 之间。
+#: V3.12.11：现场仿真端日志实测 CARLA frame/tick 恒为 2.00（9855 tick→19708 帧），
+#:   物理推进 ≈2× 场景时钟（trace 中「位移速率/指令速度」中位 2.04）：V3.12.10 的
+#:   185m 路线在现场仍会在 sim≈93~122s（43%~56% 时长）耗尽并提前泊车。路线长改按
+#:   节奏系数覆盖整段时长（duration×设计巡航速度×2.0，218s→436m），单步上限放宽到
+#:   16m（契约 32 点 × 16m = 512m，覆盖 2× 节奏下 ≤256s 的场景）。
+SIL_WAYPOINT_MIN_GAP_M = 2.0
+_SIL_WAYPOINT_MIN_GAP_M = SIL_WAYPOINT_MIN_GAP_M
 _SIL_WAYPOINT_FIRST_CLEARANCE_M = 0.30
 _SIL_WAYPOINT_MAX_HEADING_DIFF_DEG = 90.0
+#: 航点规划：设计巡航速度（m/s，与车端 SIL 巡航 cruise_max_speed 默认 1.0 对齐）。
+_SIL_WAYPOINT_DESIGN_SPEED_MS = 1.0
+#: 航点规划：路线覆盖时长比例（1.0 = 覆盖整段场景时长；V3.12.10 的 0.85 在 2× 节奏下
+#: 会让车辆在末点后泊车约 1/6 场景时长，已由节奏系数取代）。
+_SIL_WAYPOINT_DURATION_FRACTION = 1.0
+#: 航点规划：内部推进节奏系数（现场实测 frame/tick≈2 → 物理推进 ≈2× 场景时钟）。
+_SIL_WAYPOINT_PACE_FACTOR = 2.0
+#: 航点规划：路线下限（米，短场景仍保证足够行驶里程）。
+_SIL_WAYPOINT_MIN_ROUTE_M = 64.0
+#: 航点规划：首选步长 / 单步上限（米）与点数范围（上限对齐契约 maxItems=32）。
+_SIL_WAYPOINT_PREFERRED_STEP_M = 8.0
+_SIL_WAYPOINT_MAX_STEP_M = 16.0
+_SIL_WAYPOINT_MIN_COUNT = 8
+_SIL_WAYPOINT_MAX_COUNT = 32
+#: 兼容旧名（V3.12.9 及之前固定 4m×16 配置；外部引用/旧文档仍可导入）。
+_SIL_WAYPOINT_STEP_M = 4.0
+_SIL_WAYPOINT_COUNT = 16
 #: V3.12.4：真 SIL 下环视相机帧率上限（1080p 编码 121~163ms/帧拖累 RTF）。
 _SIL_OVERVIEW_MAX_FPS = 5.0
 #: V3.8.6：物理卡滞判定窗口（秒）：油门高却几乎不动持续超此时长→停油保持制动。
@@ -244,6 +270,25 @@ _EGO_BRAKE_RELEASE_HALF_M = 3.0
 #: 不会误触。可用 ``HUNTER_SIM_EGO_EVENT_BRAKE_MAX_HOLD_S`` 覆盖（<=0 关闭兜底=旧行为）。
 _EGO_EVENT_BRAKE_MAX_HOLD_S_DEFAULT = 15.0
 _EGO_EVENT_BRAKE_MAX_HOLD_S_ENV = "HUNTER_SIM_EGO_EVENT_BRAKE_MAX_HOLD_S"
+
+
+#: V3.12.10：真 SIL 纵向速度环改 PI 伺服（前馈基线仍用 _EGO_SPEED_FEEDFORWARD）。
+#: 旧实现是纯 P + 死区（死区内只给 ff=0.12）：ff 在 1 m/s 下仍持续加速（阻力近零）→
+#: 越过 +0.15 死区 → 刹车 0.8×超速（刹车力远大于油门）猛掉速 → 死区掉回 ff 又猛加速，
+#: 形成「加速-刹车」自激极限环（现场 trace：cmd 恒 1.00 时 v_fwd 在 0.26~1.20 间摆动）。
+#:   · P 增益下调到 0.35（旧 0.6 与刹车 0.8 叠加过激）；
+#:   · I 项在油门单位上累计并钳位到 [-ff, I_MAX]（允许低于 ff → 学到真实稳态油门，
+#:     零油门/看门狗/换挡时清零；油门顶满或刹车顶满时停止同向积分做抗饱和）；
+#:   · 驱动需求 u = ff + Kp·error + I：u≥0 给油门、u<0 给与 -u 成比例的刹车
+#:     （u=0 处连续，不再在死区边界阶跃踩刹），最终收敛到目标速度而非极限环。
+_EDGE_SPEED_KP = 0.35
+_EDGE_SPEED_KI = 0.3
+_EDGE_SPEED_I_MAX = 0.85
+#: 真 SIL 控制周期默认值（秒）：_apply_edge_control 每拍写入实际 delta_seconds。
+_EDGE_DEFAULT_DT_S = 0.02
+#: 积分步长 dt 合法区间（秒，防异常大/小 dt 把积分打爆）。
+_EDGE_INTEGRAL_DT_MIN_S = 0.005
+_EDGE_INTEGRAL_DT_MAX_S = 0.2
 
 
 def _ego_event_brake_max_hold_s() -> float:
@@ -591,6 +636,9 @@ class BuiltinScenario(CustomScenarioBase):
         self._sil_waypoints: list[dict[str, float]] = []
         # V3.12.9：真 SIL 纵向速度反馈低通状态（与 setup 重置一致，防未 setup 路径 AttributeError）
         self._edge_speed_filt: Optional[float] = None
+        # V3.12.10：真 SIL 纵向 PI 速度伺服积分（油门单位，[-ff, I_MAX]）与上拍 dt
+        self._edge_speed_integral: float = 0.0
+        self._last_edge_dt: float = _EDGE_DEFAULT_DT_S
         # 环视编码忙标志（回调线程只读；编码线程 try/finally 维护，忙时整帧跳过拷贝）
         self._overview_encoding: bool = False
         # 事件动作说明日志去重（V3.12.3：同 event/action 只打首次，避免逐 tick 刷屏）
@@ -875,6 +923,9 @@ class BuiltinScenario(CustomScenarioBase):
         self._edge_watchdog_stale = False
         # V3.12.9：真 SIL 纵向速度反馈低通状态（None=下一拍用实测值初始化）
         self._edge_speed_filt: Optional[float] = None
+        # V3.12.10：真 SIL 纵向 PI 积分与控制周期同步重置
+        self._edge_speed_integral = 0.0
+        self._last_edge_dt = _EDGE_DEFAULT_DT_S
         self._edge_control_frames = 0
         self._edge_stale_frames = 0
         self._edge_last_linear_x = 0.0
@@ -1839,9 +1890,11 @@ class BuiltinScenario(CustomScenarioBase):
             return
         first = waypoints[0]
         last = waypoints[-1]
+        plan_count, plan_step_m = self._sil_waypoint_plan()
         logger.info(
             "sil_waypoints_ready: scene=%s count=%d accepted=%s "
-            "spawn=(%.2f,%.2f,yaw=%.1f) first=(%.2f,%.2f,yaw=%.1f) last=(%.2f,%.2f)",
+            "spawn=(%.2f,%.2f,yaw=%.1f) first=(%.2f,%.2f,yaw=%.1f) last=(%.2f,%.2f) "
+            "plan=(count=%d,step=%.1fm,duration=%.0fs,pace=%.1f)",
             self._config.scene_id,
             len(waypoints),
             accepted if isinstance(accepted, int) else "n/a",
@@ -1853,7 +1906,42 @@ class BuiltinScenario(CustomScenarioBase):
             math.degrees(first["yaw"]),
             last["x"],
             last["y"],
+            plan_count,
+            plan_step_m,
+            float(self._config.duration_seconds),
+            _SIL_WAYPOINT_PACE_FACTOR,
         )
+
+    def _sil_waypoint_plan(self) -> tuple[int, float]:
+        """V3.12.10：按场景时长规划 SIL 航点数量与步长（米）。
+
+        目标路线长 = duration × 设计巡航速度 × 覆盖比例 × 节奏系数（下限
+        _SIL_WAYPOINT_MIN_ROUTE_M）；点数 = clamp(ceil(目标/首选步长), MIN_COUNT,
+        MAX_COUNT)（上限对齐契约 `meta.waypoints` maxItems=32）；步长 = 目标/点数并
+        钳位到 [相邻下限, 单步上限]。固定 64m 路线会让长场景（duration=218s）在
+        sim≈64s 就到达末点（车端置 cruise_completed 停发非零速）。
+
+        V3.12.11：现场实测 frame/tick≈2 使物理推进 ≈2× 场景时钟，路线须乘节奏系数
+        才不在场景中段再次耗尽（218s → 32 点 × 13.63m ≈ 436m）。
+        """
+        try:
+            duration = float(self._config.duration_seconds)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if not math.isfinite(duration) or duration <= 0.0:
+            duration = 0.0
+        target_m = max(
+            _SIL_WAYPOINT_MIN_ROUTE_M,
+            duration
+            * _SIL_WAYPOINT_DESIGN_SPEED_MS
+            * _SIL_WAYPOINT_DURATION_FRACTION
+            * _SIL_WAYPOINT_PACE_FACTOR,
+        )
+        count = int(math.ceil(target_m / _SIL_WAYPOINT_PREFERRED_STEP_M))
+        count = max(_SIL_WAYPOINT_MIN_COUNT, min(_SIL_WAYPOINT_MAX_COUNT, count))
+        step_m = target_m / float(count)
+        step_m = max(_SIL_WAYPOINT_MIN_GAP_M, min(_SIL_WAYPOINT_MAX_STEP_M, step_m))
+        return count, step_m
 
     def _generate_lane_waypoints(self, world: Any) -> list[dict[str, float]]:
         """沿自车出生车道中心线生成 SIL 航点（CARLA 原始系，yaw 为弧度）。
@@ -1906,14 +1994,16 @@ class BuiltinScenario(CustomScenarioBase):
             points: list[dict[str, float]] = []
             current = waypoint
             attempts = 0
-            while len(points) < _SIL_WAYPOINT_COUNT and attempts < _SIL_WAYPOINT_COUNT * 3:
+            plan_count, plan_step_m = self._sil_waypoint_plan()
+            attempts_limit = max(plan_count * 3, _SIL_WAYPOINT_MIN_COUNT * 3)
+            while len(points) < plan_count and attempts < attempts_limit:
                 attempts += 1
                 # 必须沿当前点继续前进（若固定绑定链头 next，每轮都拿到同一个点，
                 # 相邻间距 0 被滤掉后只能产出 1 个航点）
                 step_next = getattr(current, "next", None)
                 if not callable(step_next):
                     break
-                nxt = step_next(_SIL_WAYPOINT_STEP_M)
+                nxt = step_next(plan_step_m)
                 if not nxt:
                     break
                 current = nxt[0]
@@ -2677,6 +2767,10 @@ class BuiltinScenario(CustomScenarioBase):
         """
         if self._ego is None or self._control_driver is None:
             return
+        # V3.12.10：记录控制周期供 PI 伺服积分使用（本拍使用的 delta_seconds）
+        self._last_edge_dt = (
+            delta_seconds if delta_seconds > 0.0 else _EDGE_DEFAULT_DT_S
+        )
         # V3.11.0：step_id 缺省时由 sim_time/固定步长派生（旧单参调用路径兼容）
         if step_id is None and sim_time is not None and delta_seconds > 0.0:
             step_id = int(round(sim_time / delta_seconds))
@@ -2732,6 +2826,8 @@ class BuiltinScenario(CustomScenarioBase):
             self._ego_phys_stuck_warned = False
             # 刹停期间反馈跟踪实测（恢复时不被旧滤波值拖回）
             self._edge_speed_filt = current
+            # V3.12.10：刹停期间清空 PI 积分（恢复后从当前误差重新收敛）
+            self._edge_speed_integral = 0.0
         else:
             if self._edge_watchdog_stale:
                 logger.info("edge_control_recovered: 控制帧恢复，继续执行 /cmd_vel")
@@ -3051,6 +3147,9 @@ class BuiltinScenario(CustomScenarioBase):
             "physical_stuck_events": int(self._ego_phys_stuck_count),
             "speed_stuck_events": int(self._speed_stuck_count),
             "traveled_distance_m": round(float(self._traveled_distance_m), 2),
+            # V3.12.11：SIL 设计巡航速度（m/s）——评估引擎据此修正「终航点必达」
+            # 判据的覆盖速度（场景 initial_speed 常为 3.0，远高于车端巡航 1.0）。
+            "cruise_speed_ms": _SIL_WAYPOINT_DESIGN_SPEED_MS,
         }
 
     def _edge_twist_to_control(
@@ -3063,8 +3162,14 @@ class BuiltinScenario(CustomScenarioBase):
             angular_z: 横摆角速度指令（rad/s，ROS 约定左转为正）。
             current: 当前前向投影速度（m/s，带符号，倒车为负）。
 
-        纵向沿用确定性控制的 P + 巡航前馈 + 稳态死区；倒车时把反馈量按挡位
-        方向取符号，使 ``|目标| - 反馈`` 与前进同形（否则负目标会被误判为超速而刹停）。
+        纵向 V3.12.10 改为 PI 速度伺服（保留巡航前馈基线）：
+        ``u = ff + Kp·error + I``，I 在油门单位累计并钳位到 ``[-ff, I_MAX]``，
+        I 项在油门输出顶满（u≥1）或刹车顶满（u≤-Kp/GAIN）时停止同向积分（抗饱和）；
+        ``u ≥ 0`` 给油门，``u < 0`` 给与 ``-u`` 成比例的连续刹车（u=0 处连续）。
+        旧实现「纯 P + 死区（死区内只给前馈、超速才猛刹）」在低阻工况下自激成
+        「加速→猛刹→再加速」极限环（现场 cmd 恒 1.00 时 v 在 0.26~1.20 摆动）。
+        目标为零且未超速时仍保持制动防溜车，并清空积分。
+        倒车时把反馈量按挡位方向取符号，使 ``|目标| - 反馈`` 与前进同形。
 
         横向按自行车模型 ``steer = atan(L·ω / max(|v|, 0.5))``，限幅后归一到 [-1, 1]。
         **符号约定**：CARLA/Unreal 为左手系（X 前、Y 右），``steer>0`` 使车朝 +Y
@@ -3089,23 +3194,70 @@ class BuiltinScenario(CustomScenarioBase):
                 # 仍在移动：先刹停，挡位保持不变（CARLA 行进中换挡无效）
                 return 0.0, 1.0, 0.0
             self._edge_reverse = want_reverse
+            # V3.12.10：换挡后积分清零（前后挡误差符号不同，不得沿用）
+            self._edge_speed_integral = 0.0
         reverse = self._edge_reverse
         target = abs(linear_x)
         feedback = -current if reverse else current
         error = target - feedback
-        if error > _EGO_SPEED_DEADBAND:
-            throttle = min(1.0, max(0.0, _EGO_SPEED_FEEDFORWARD + _EGO_SPEED_KP * error))
-            brake = 0.0
-        elif error < -_EGO_SPEED_DEADBAND:
+        try:
+            dt = float(self._last_edge_dt)
+        except (TypeError, ValueError):
+            dt = _EDGE_DEFAULT_DT_S
+        if not math.isfinite(dt) or dt <= 0.0:
+            dt = _EDGE_DEFAULT_DT_S
+        dt = max(_EDGE_INTEGRAL_DT_MIN_S, min(_EDGE_INTEGRAL_DT_MAX_S, dt))
+        # V3.12.10：PI 驱动需求 u（油门单位）；u≥0 给油门、u<0 给与 -u 成比例
+        # 的连续刹车（u=0 处连续，不再「死区内只给前馈/超速才猛刹」两段跳变）。
+        # 先按当前 u 做抗饱和判定再累计积分：
+        #   · 欠速且 u≥1（油门已顶满）→ 停积；
+        #   · 超速且 u≤0（已在制动）→ 停积；
+        #   · 死区内小误差照常参与积分（否则近零阻力工况会把残余误差永远留在
+        #     死区：既不补油也不轻刹，超速被「冻」在目标上方）。
+        if target <= _EGO_SPEED_DEADBAND:
+            # 停车指令：积分清零；未超速保持制动（防溜车），超速按误差给刹车。
+            # 注：该分支必须在积分/映射之前判定，保证零指令时不会被前馈推着蠕动。
+            self._edge_speed_integral = 0.0
             throttle = 0.0
-            brake = min(1.0, max(0.0, _EGO_BRAKE_GAIN * -error))
-        elif target <= _EGO_SPEED_DEADBAND:
-            # 指令为零：停稳后保持制动（防溜车）
-            throttle = 0.0
-            brake = _EGO_BRAKE_HOLD
+            if error < -_EGO_SPEED_DEADBAND:
+                brake = min(1.0, max(0.0, _EGO_BRAKE_GAIN * -error))
+            else:
+                brake = _EGO_BRAKE_HOLD
         else:
-            throttle = _EGO_SPEED_FEEDFORWARD
-            brake = 0.0
+            drive = (
+                _EGO_SPEED_FEEDFORWARD
+                + _EDGE_SPEED_KP * error
+                + self._edge_speed_integral
+            )
+            saturated = (
+                (error > _EGO_SPEED_DEADBAND and drive >= 1.0)
+                or (
+                    error < -_EGO_SPEED_DEADBAND
+                    and drive <= -_EDGE_SPEED_KP / _EGO_BRAKE_GAIN
+                )
+            )
+            if not saturated:
+                self._edge_speed_integral = max(
+                    -_EGO_SPEED_FEEDFORWARD,
+                    min(
+                        _EDGE_SPEED_I_MAX,
+                        self._edge_speed_integral + _EDGE_SPEED_KI * error * dt,
+                    ),
+                )
+            drive = (
+                _EGO_SPEED_FEEDFORWARD
+                + _EDGE_SPEED_KP * error
+                + self._edge_speed_integral
+            )
+            if drive >= 0.0:
+                throttle = min(1.0, drive)
+                brake = 0.0
+            else:
+                throttle = 0.0
+                brake = min(
+                    1.0,
+                    max(0.0, _EGO_BRAKE_GAIN * (-drive) / _EDGE_SPEED_KP),
+                )
         # V3.9.3：静止起步用「指令目标速度」与当前速度的较大者做分母。原实现只用
         # abs(current)，起步瞬间 v=1.2/ω=0.5 被 0.5 下限放大成满舵 -1.000，车辆带着
         # 满舵起步易打滑画龙；目标为 0（停车）时仍退回 0.5 下限防除零。
