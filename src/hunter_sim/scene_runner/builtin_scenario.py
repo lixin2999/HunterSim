@@ -37,11 +37,16 @@ from hunter_sim.common.models import SensorType
 from hunter_sim.common.utils import get_logger
 from hunter_sim.scene_runner.custom_scenario import CustomScenarioBase
 from hunter_sim.scene_runner.determinism import apply_seed, derive_seed
-from hunter_sim.scene_runner.event_detector import EventDetector, TriggerMetrics
+from hunter_sim.scene_runner.event_detector import (
+    EventDetector,
+    TriggerMetrics,
+    trigger_matches,
+)
 from hunter_sim.scene_runner.scene_config import (
     EgoVehicleConfig,
     ScenarioBehaviorType,
     SceneConfig,
+    SceneEventTrigger,
     SceneEventType,
     SensorSpec,
     SpawnPoint,
@@ -463,8 +468,13 @@ class _ScriptedWalker:
         done: 是否已到达/放弃（到达后不再抖动）。
         mode: ``"cross"`` 匀速横穿；``"dash"`` sudden_cross 时机化窜入。
         waiting: ``dash`` 模式下是否仍在等待自车接近（未到触发距离前不移动）。
-        trigger_distance_m: ``dash`` 模式下自车水平距离小于该值才发起窜入。
+        trigger_distance_m: ``dash`` 模式下自车水平距离小于该值才发起窜入
+            （仅在未配置 ``release_trigger`` 时作为旧版兜底）。
         dash_speed_ms: ``dash`` 窜入阶段的速度（>0 时覆盖 speed_ms）。
+        release_trigger: V3.12.12 场景预设/参与者行为触发条件；命中前保持在
+            出生点（``waiting=True``），命中后按 ``mode`` 释放。
+        release_source: 触发来源标识（``event:ev-1`` / ``participant:xxx``），
+            供日志排障。
         contact_reported: V3.8.18 是否已上报过与自车的接触碰撞（去重，
             物理禁用后碰撞传感器不再触发，改由距离接触判定补报一次）。
     """
@@ -479,6 +489,8 @@ class _ScriptedWalker:
     waiting: bool = False
     trigger_distance_m: float = 0.0
     dash_speed_ms: float = 0.0
+    release_trigger: Optional[SceneEventTrigger] = None
+    release_source: str = ""
     contact_reported: bool = False
 
 
@@ -1080,9 +1092,21 @@ class BuiltinScenario(CustomScenarioBase):
             self._apply_edge_control(delta_seconds, timestamp, step_id)
         else:
             self._apply_ego_manual_speed(delta_seconds)
-        self._advance_scripted_walkers(delta_seconds)
         self._update_traveled_distance(delta_seconds)
         self._update_sil_route_progress()
+        metrics: Optional[TriggerMetrics] = None
+        if not self._config.extra_params.get("disable_scene_event_triggers"):
+            try:
+                metrics = self._trigger_metrics(world, timestamp, delta_seconds)
+                self._last_trigger_metrics = metrics
+                fired = self._event_detector.update_scene_triggers(timestamp, metrics)
+                self._apply_scene_event_actions(fired)
+            except Exception as exc:  # noqa: BLE001  事件评估失败不阻断仿真
+                logger.debug(f"Scene trigger evaluation failed: {exc}")
+        # V3.12.12：先按场景预设触发条件放行横穿参与者，再推进其位姿；
+        # 事件命中同一 tick 参与者即开始移动，不再等到自车贴近才触发窜入。
+        self._release_scripted_walkers(metrics)
+        self._advance_scripted_walkers(delta_seconds)
         self._warn_ego_speed_stuck()
         for controller in list(self._participant_controllers):
             try:
@@ -1096,16 +1120,6 @@ class BuiltinScenario(CustomScenarioBase):
                 self._apply_participant_action(controller, action)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"Participant behavior apply failed: {exc}")
-
-        if self._config.extra_params.get("disable_scene_event_triggers"):
-            return
-        try:
-            metrics = self._trigger_metrics(world, timestamp, delta_seconds)
-            self._last_trigger_metrics = metrics
-            fired = self._event_detector.update_scene_triggers(timestamp, metrics)
-            self._apply_scene_event_actions(fired)
-        except Exception as exc:  # noqa: BLE001  事件评估失败不阻断仿真
-            logger.debug(f"Scene trigger evaluation failed: {exc}")
 
     def check_finish(self, world: Any, timestamp: float) -> bool:
         """运行时长达到 ``duration_seconds`` 时结束场景。"""
@@ -4135,12 +4149,37 @@ class BuiltinScenario(CustomScenarioBase):
                 physics_setter(False)
             except Exception as exc:  # noqa: BLE001  旧版服务端/桩不支持时降级
                 logger.debug(f"Walker set_simulate_physics(False) failed: {exc}")
+        release_trigger, release_source = self._select_walker_release_trigger(participant)
         if is_sudden:
             walker.mode = "dash"
             walker.waiting = True
-            walker.trigger_distance_m = _SUDDEN_CROSS_TRIGGER_M
             walker.dash_speed_ms = _SUDDEN_CROSS_DASH_SPEED_MS
+            if release_trigger is None:
+                # 无场景预设触发时的旧版兜底：自车贴近到动态距离才窜入
+                walker.trigger_distance_m = _SUDDEN_CROSS_TRIGGER_M
+        else:
+            # V3.12.12：普通横穿同样遵守场景预设触发条件，命中前原地等待
+            walker.waiting = release_trigger is not None
+        walker.release_trigger = release_trigger
+        walker.release_source = release_source
         self._scripted_walkers.append(walker)
+        if release_trigger is not None:
+            motion_note = (
+                f"dash {_SUDDEN_CROSS_DASH_SPEED_MS:.1f}m/s"
+                if is_sudden
+                else f"cross {walker.speed_ms:.2f}m/s"
+            )
+            timing_note = (
+                f" [wait for {release_source} {self._describe_trigger(release_trigger)}"
+                f" then {motion_note}]"
+            )
+        elif is_sudden:
+            timing_note = (
+                f" [wait until ego<{_SUDDEN_CROSS_TRIGGER_M:.0f}m then dash "
+                f"{_SUDDEN_CROSS_DASH_SPEED_MS:.1f}m/s]"
+            )
+        else:
+            timing_note = ""
         logger.info(
             "Walker '%s' scripted %s crossing: speed=%.2f m/s from=(%.1f,%.1f) "
             "to=(%.1f,%.1f) distance_to_ego=%s%s",
@@ -4152,13 +4191,81 @@ class BuiltinScenario(CustomScenarioBase):
             target[0],
             target[1],
             _format_distance(self._distance_to_ego(spawn_point)),
-            (
-                f" [wait until ego<{_SUDDEN_CROSS_TRIGGER_M:.0f}m then dash "
-                f"{_SUDDEN_CROSS_DASH_SPEED_MS:.1f}m/s]"
-                if is_sudden
-                else ""
-            ),
+            timing_note,
         )
+
+    def _select_walker_release_trigger(
+        self, participant: TrafficParticipantConfig
+    ) -> tuple[Optional[SceneEventTrigger], str]:
+        """选取脚本化行人的放行触发条件（V3.12.12）。
+
+        优先级：参与者自身 ``behavior_trigger``（可评估类型）> 场景事件中的
+        距离逼近类触发（如 ``pedestrian_crossing`` 的 relative_distance
+        ``<`` 阈值）> 其它距离触发 > 其它可评估场景事件。
+        ``DISABLED``/``EVENT``/``POSITION`` 不参与每 tick 度量评估，不作为
+        放行条件；显式关闭场景事件评估时同样不启用预设触发，退回旧版兜底。
+        """
+        if self._config.extra_params.get("disable_scene_event_triggers"):
+            return None, ""
+        own = participant.behavior_trigger
+        unsupported = (TriggerType.DISABLED, TriggerType.EVENT, TriggerType.POSITION)
+        if own is not None and own.trigger_type not in unsupported:
+            return own, f"participant:{participant.participant_id}"
+        candidates: list[tuple[Any, SceneEventTrigger]] = []
+        for definition in self._config.scene_events:
+            trigger = definition.trigger
+            if not getattr(definition, "is_runtime_evaluable", True):
+                continue
+            if trigger.trigger_type in unsupported:
+                continue
+            candidates.append((definition, trigger))
+        if not candidates:
+            return None, ""
+        approaching = [
+            item
+            for item in candidates
+            if item[1].trigger_type is TriggerType.DISTANCE
+            and item[1].comparator in ("<", "<=")
+        ]
+        distance_candidates = [
+            item
+            for item in candidates
+            if item[1].trigger_type is TriggerType.DISTANCE
+        ]
+        definition, trigger = (approaching or distance_candidates or candidates)[0]
+        return trigger, f"event:{definition.event_id}"
+
+    @staticmethod
+    def _describe_trigger(trigger: SceneEventTrigger) -> str:
+        """触发器可读描述（日志/排障用）。"""
+        relation = f"({trigger.relation})" if trigger.relation else ""
+        return (
+            f"{trigger.trigger_type.value}{relation} "
+            f"{trigger.comparator} {trigger.value:g}"
+        )
+
+    def _release_scripted_walkers(self, metrics: Optional[TriggerMetrics]) -> None:
+        """按场景预设触发条件放行等待中的脚本化行人（V3.12.12）。"""
+        if metrics is None:
+            return
+        for walker in self._scripted_walkers:
+            if walker.done or not walker.waiting or walker.release_trigger is None:
+                continue
+            try:
+                hit = trigger_matches(walker.release_trigger, metrics)
+            except Exception as exc:  # noqa: BLE001 单条触发评估失败不阻断场景
+                logger.debug(f"Scripted walker release trigger failed: {exc}")
+                continue
+            if hit is True:
+                walker.waiting = False
+                logger.info(
+                    "scripted_walker_release: actor=%s source=%s trigger=%s "
+                    "sim_time=%.2fs",
+                    int(getattr(walker.actor, "id", -1)),
+                    walker.release_source,
+                    self._describe_trigger(walker.release_trigger),
+                    float(metrics.elapsed_s),
+                )
 
     def _advance_scripted_walkers(self, delta_seconds: float) -> None:
         """把脚本化行人按速度推向目标点（到达后停止，避免来回抖动）。"""
@@ -4192,35 +4299,39 @@ class BuiltinScenario(CustomScenarioBase):
                     )
                 ) and not is_placeholder_origin(walker.spawn):
                     continue
-                # sudden_cross：自车接近前保持在出生点不动（等待窜入时机）。
-                # 用自车实时位姿（_ego_live_pose 已忽略首 tick 前的占位读数）判定
-                # 水平距离；仍在触发距离之外就本 tick 不推进，到位后切窜入速度。
-                if walker.mode == "dash" and walker.waiting:
-                    ego_pose = self._ego_live_pose()
-                    if ego_pose is None:
-                        continue  # 自车尚未同步，本 tick 不判定，继续等待
-                    gap = math.hypot(
-                        ego_pose.x - float(location.x),
-                        ego_pose.y - float(location.y),
-                    )
-                    # V3.12.9：触发距离按自车速度×横穿时长对齐。旧固定 15m 对 1m/s 的
-                    #   SIL 巡航过早：行人 4.5m/s 横穿 20m 仅 4.4s 就穿完，而车要 40+ s
-                    #   才到横穿点（“行人早走了，车才到”）；逆行/掉头又反复穿越触发区
-                    #   使事件重复触发。目标：车到达横穿线时行人正走到路中 → 自车感知
-                    #   能看见并让行。
-                    cross_dist = math.hypot(
-                        walker.destination[0] - float(location.x),
-                        walker.destination[1] - float(location.y),
-                    )
-                    dash_speed = (
-                        walker.dash_speed_ms if walker.dash_speed_ms > 0 else walker.speed_ms
-                    )
-                    cross_time = cross_dist / max(float(dash_speed), 0.5)
-                    ego_speed = abs(self._current_speed(self._ego))
-                    trigger_m = max(4.0, min(20.0, ego_speed * cross_time * 0.8 + 1.0))
-                    if gap > trigger_m:
-                        continue  # 自车尚远，保持在路缘等待
-                    walker.waiting = False  # 时机已到，发起快速窜入
+                # V3.12.12：带场景预设触发条件的行人在条件命中前保持在出生点；
+                # 仅无预设条件的 sudden_cross 仍走旧版自车接近动态兜底。
+                if walker.waiting:
+                    if walker.mode == "dash" and walker.release_trigger is None:
+                        ego_pose = self._ego_live_pose()
+                        if ego_pose is None:
+                            continue  # 自车尚未同步，本 tick 不判定，继续等待
+                        gap = math.hypot(
+                            ego_pose.x - float(location.x),
+                            ego_pose.y - float(location.y),
+                        )
+                        # V3.12.9：触发距离按自车速度×横穿时长对齐。旧固定 15m 对 1m/s 的
+                        #   SIL 巡航过早：行人 4.5m/s 横穿 20m 仅 4.4s 就穿完，而车要 40+ s
+                        #   才到横穿点（“行人早走了，车才到”）；逆行/掉头又反复穿越触发区
+                        #   使事件重复触发。目标：车到达横穿线时行人正走到路中 → 自车感知
+                        #   能看见并让行。
+                        cross_dist = math.hypot(
+                            walker.destination[0] - float(location.x),
+                            walker.destination[1] - float(location.y),
+                        )
+                        dash_speed = (
+                            walker.dash_speed_ms if walker.dash_speed_ms > 0 else walker.speed_ms
+                        )
+                        cross_time = cross_dist / max(float(dash_speed), 0.5)
+                        ego_speed = abs(self._current_speed(self._ego))
+                        trigger_m = max(4.0, min(20.0, ego_speed * cross_time * 0.8 + 1.0))
+                        if gap > trigger_m:
+                            continue  # 自车尚远，保持在路缘等待
+                        walker.waiting = False  # 时机已到，发起快速窜入
+                    elif walker.release_trigger is not None:
+                        continue  # 等场景预设触发条件命中（_release_scripted_walkers）
+                    else:
+                        walker.waiting = False
                 dx = walker.destination[0] - float(location.x)
                 dy = walker.destination[1] - float(location.y)
                 distance = math.hypot(dx, dy)

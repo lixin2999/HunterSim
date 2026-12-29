@@ -6483,3 +6483,62 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - 行覆盖率与 `mypy strict` 未在 V3.12.11 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。
 - 车端 `colcon build` 与真 SIL 实机复测待 Jetson（本机 Windows 无 ROS2/CARLA）。
 - SIL 判据阈值（偏道 2.0m、终航点 3.0m、进度下限 20%）仍为保守初值，待真 SIL 实跑标定后固化。
+
+## V3.12.12 — 真 SIL 现场复测修复：横穿参与者按场景预设触发条件放行
+
+**发布日期**：2026-12-29
+**版本定位**：真 SIL 闭环问题修复（patch，版本 3.12.11 → 3.12.12）。针对 2026-12-29 真 SIL 现场复测反馈（横穿参与者不按场景预设触发、直到自车贴近才启动）进行修复；无契约破坏、无新增必需环境变量；配套 HunterEdge V0.5.9 / HunterCore V1.30.7（无契约变更）。
+
+### 一、现场证据与根因
+
+- **run-1 `pedestrian_crossing`**：5 个行人全部在 setup 时立即起步，没有等待场景预设事件 `ev-1`（`distance < 15`）。
+- **run-2 `animal_crossing`**：`animal-1` 出生点 `(548.6, 37.2)`（自车前方约 45m、左侧 -4.5m），配置速度 4.00 m/s、终点 `(548.6, 57.2)`；场景事件 `ev-1`（`relative_distance longitudinal < 39`）在仿真时刻 12.98 s 已触发（`actual=38.970`），但脚本化 walker 仍按旧版「自车距离动态启发式」在出生点等待，直到自车贴近约 0.5m 才以 4.5m/s 窜出；仿真 42.20 s 发生接触（`gap=1.44m ≤ 1.50m`）。
+- **根因（`scene_runner/builtin_scenario.py`）**：脚本化横穿 walker 注册时未消费场景预设触发/事件语义——普通横穿在 t=0 立即起步；`sudden_cross` 无视配置的触发条件，固定使用「自车接近到动态距离」启发式；场景事件（`update_scene_triggers`）从未驱动 walker 放行。
+- **修复**：`scene_runner/event_detector.py` 抽出共享 `trigger_matches(trigger, metrics)`；`builtin_scenario.py` 在 `tick()` 中先评估场景事件触发/动作，再放行并推进行人；脚本化 walker 注册时按「参与者 `behavior_trigger` 优先，其次场景距离逼近类事件（`DISTANCE` + `<`/`<=`，含 `relative_distance longitudinal`），再次其它 `DISTANCE`/可评估事件」选择放行触发条件，命中前保持出生点、命中同一 tick 即按场景速度横穿/窜入，且只放行一次；`sudden_cross` 保留 `_SUDDEN_CROSS_DASH_SPEED_MS=4.5` 窜入速度；无任何可用触发条件时保持旧行为（普通横穿立即走、`sudden_cross` 自车接近动态兜底）；`extra_params["disable_scene_event_triggers"]` 为真时禁用场景事件触发。
+
+### 二、变更
+
+1. **`src/hunter_sim/scene_runner/event_detector.py`**：
+   - 新增模块级 `trigger_matches(trigger, metrics) -> Optional[bool]`，与 `EventDetector.update_scene_triggers` 共用 `_actual_value`/`_compare` 判定口径（缺度量返回 `None`）；`update_scene_triggers` 本身未改，避免影响既有事件检测行为。
+2. **`src/hunter_sim/scene_runner/builtin_scenario.py`**：
+   - `_ScriptedWalker` 新增 `release_trigger` / `release_source`；`_register_scripted_walker` / `_select_walker_release_trigger` 按上述优先级选择放行触发条件并记录日志提示（`[wait for <source> <trigger> then ...]`）。
+   - `_release_scripted_walkers(metrics)`：仅在 `release_trigger` 命中时清除 `waiting`（单次放行），未命中/无度量保持出生点。
+   - `tick()`：先更新场景事件触发与动作，再用本 tick 指标放行脚本化 walker，随后推进；修复「预设事件已触发但参与者不启动 / 启动过晚」。
+3. **测试（2203 → 2220 passed）**：
+   - 新增 `tests/test_v31212_sil_crossing_triggers.py` 17 项：`trigger_matches` 距离关系与不可评估返回 None、参与者自身触发优先、逼近距离事件优先于其它距离/时间事件、无距离事件回退时间事件、参与者不可用触发类型回退场景事件、无事件返回 None、`disable_scene_event_triggers` 降级、普通横穿等待场景事件、`sudden_cross` 使用场景事件并保持 4.5m/s、无触发时 `sudden_cross` 保留动态距离兜底、无触发普通横穿立即起步、触发器单次释放且条件回落不重新等待、`metrics=None` 保持等待、`tick()` 命中同 tick 放行并推进、`sudden_cross` 命中按 4.5m/s 推进、参与者触发先于场景事件阈值生效。
+   - 适配：`tests/test_v3128_sil_hardening.py` 版本断言与 docstring → 3.12.12。
+
+### 三、验证
+
+- 专项 `pytest tests/test_v31212_sil_crossing_triggers.py tests/test_v3128_sil_hardening.py -q`：**37 passed**。
+- 全量 `pytest tests -q --ignore=tests\performance`：**2220 passed**（V3.12.11 基线 2203 + 17 新增）。
+- 静态检查 `ruff check --select E,F,W --line-length 120`（改动/新增 py 文件）：**0 告警**。
+- 车端/平台：HunterEdge V0.5.9（sil_bridge 254 + hunter_bringup 4 = 258 passed）、HunterCore V1.30.7（`verify_data_layer.py` 37 项通过、`verify_infra.py` 全部通过；无契约变更）。
+
+### 四、部署
+
+- 仿真机：`git pull` → `uv pip install -e .`（`huntersim version` 应为 `3.12.12`）→ `huntersim down && huntersim up`；镜像 tag `hunter-sim:3.12.12`。无新增必需 `.env` 变量。
+- Jetson：同步 HunterEdge V0.5.9 后 `colcon build --symlink-install --packages-select sil_bridge_agent`（仅 Python `session.py` 改动，无需重编 `auto_mission`），停旧进程后重跑 `bash src/hunter_bringup/scripts/hunter_sil_up.sh`。
+- 平台：同步 HunterCore V1.30.7（无契约/DDL/镜像变更）。
+
+### 五、向后兼容与行为变化
+
+- 横穿参与者：存在场景事件触发条件时，普通横穿不再 t=0 立即起步，而是等待触发命中；`sudden_cross` 优先遵守参与者自身 `behavior_trigger` 或场景事件触发，命中即按 4.5 m/s 窜入。无可用触发条件时保持 V3.12.11 行为。
+- 触发选择只消费可评估的 `DISTANCE` 与其它度量型触发；`DISABLED`/`EVENT`/`POSITION` 不用于放行，避免死等。
+- 无新增/修改 Kafka 契约、无新增接口与必需环境变量；旧车端/平台兼容。
+- 残差（观察项，不在本版改动范围）：run-2 在 sim 201.72~202.16 出现约 1.7s 控制帧 `sim_ts` 停留（`step_id=10003`）导致一次短暂 `grace`/`sim_lag` 制动后自恢复（`control_sim_ts=201.06`、`sim_lag_s=1.10`），疑为上游瞬时帧滞后；run-1 直道段 cmd `v=1.0` 时 `v_fwd` 0.84~1.16（均值约 1.014）、油门 0.07~0.15、刹车 0，无油门/刹车翻转，属低速 CARLA 物理残差，本版不改 PI 参数。
+
+### 六、文档同步
+
+- `pyproject.toml`：`version` 3.12.11 → **3.12.12**。
+- `README.md`：当前版本 3.12.12、补丁说明追加 V3.12.12、测试基线 → 2220 passed。
+- `user_manual.md`：版本头 → V3.12.12；§5.17 补 V3.12.12 表。
+- `deployment_and_operations.md`：版本头 → V3.12.12；真 SIL 排障速查表补 V3.12.12 行；新增 `### V3.12.11 → V3.12.12` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.12；补充预期与故障速查表补 V3.12.12 条目。
+- `.env.example`：无新增环境变量，保持不变。
+
+### 七、遗留
+
+- 行覆盖率与 `mypy strict` 未在 V3.12.12 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。
+- 车端 `colcon build` 与真 SIL 实机复测待 Jetson（本机 Windows 无 ROS2/CARLA）。
+- run-2 的瞬时控制帧 `sim_ts` 停留（~1.7s）待结合上游日志继续排查；`frame/tick=2` 根因与 SIL 判据阈值遗留同前。

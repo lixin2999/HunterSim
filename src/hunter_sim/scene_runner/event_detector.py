@@ -435,6 +435,20 @@ class EventDetector:
         logger.debug("EventDetector reset")
 
 
+def trigger_matches(
+    trigger: SceneEventTrigger, metrics: TriggerMetrics
+) -> Optional[bool]:
+    """评估单个触发器是否命中；当前度量无法评估时返回 None。
+
+    V3.12.12：场景事件评估与脚本化横穿参与者放行共用同一判定口径，
+    避免「事件已触发但参与者仍按另一套自车到达启发式等待」的语义分裂。
+    """
+    actual = _actual_value(trigger, metrics)
+    if actual is None:
+        return None
+    return _compare(actual, trigger.comparator, trigger.value)
+
+
 def _actual_value(trigger: SceneEventTrigger, metrics: TriggerMetrics) -> Optional[float]:
     """按触发类型取出本 tick 的实际度量；无法评估时返回 None。"""
     trigger_type = trigger.trigger_type
