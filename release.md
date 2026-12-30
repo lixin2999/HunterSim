@@ -6542,3 +6542,71 @@ CARLA 传感器 → BuiltinScenario(edge_link_sink) → EdgeLinkRuntime
 - 行覆盖率与 `mypy strict` 未在 V3.12.12 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。
 - 车端 `colcon build` 与真 SIL 实机复测待 Jetson（本机 Windows 无 ROS2/CARLA）。
 - run-2 的瞬时控制帧 `sim_ts` 停留（~1.7s）待结合上游日志继续排查；`frame/tick=2` 根因与 SIL 判据阈值遗留同前。
+
+## V3.12.13 — 真 SIL 现场复测修复：评估终态竞态 + 动物动态窜入 + frame/tick 自适应纠偏
+
+**发布日期**：2026-12-30
+**版本定位**：真 SIL 闭环问题修复（patch，版本 3.12.12 → 3.12.13）。针对 2026-12-30 真 SIL 现场复测反馈（车辆走走停停/左右摇摆、动物车距 ~39m 提前横穿、终态 `succeeded / COMPLETED` 但弹性评估无结果）进行修复；无契约破坏、无新增必需环境变量；配套 HunterEdge V0.5.9 / HunterCore V1.30.7（无需变更）。
+
+### 一、现场证据与根因
+
+- 场景 `SCN-2054-AC-DOG-L4-DOG-1a1e-animal`（instance `inst-b8ca626776eb4f3f8d2605f13cd190fd`，duration 218.6s）：
+  - **评估无结果**：终态 `/viz` 显示 `succeeded / COMPLETED`、`collision 1`、`lane_invasion 0`、评估结论「无评估结果」；尾部 `pose=(x=419.14,y=-13.95,yaw=179.3)`、`near_scene=147.6m`（偏离路线）。
+  - **动物提前横穿**：`sim=9.58s` 车距 39.6m 时 `Trigger reached: distance < 39 (actual=38.981)`，随后 `scripted_walker_release: actor=670 source=event:ev-1 trigger=distance(longitudinal) < 39 sim_time=9.76s`，动物在车远距离时即完成横穿。
+  - **世界节拍 2×**：日志 `CARLA world frame advanced by 2 per tick`（2×/停滞告警）；场景时钟 0.02s/tick 而 CARLA 物理实际推进 0.04s/tick，速度/转向响应快于指令，叠加纵向 PI 与横向控制表现为抖动/摇摆。
+- **根因（五维度之一：数据处理/适配器）**：`executor._on_state_change` 收到运行器 `COMPLETED`/`FAILED` 快照即映射为平台终态 `succeeded`/`failed` 写库（无 `result`）；`_persist_progress` 每 0.2s 也会把终态快照写入 `status/carla_status`；`_complete_instance` 开头 `if current.status in TERMINAL_STATUSES: return` 直接返回，跳过 `_evaluate`/写产物/发布，最终形成「终态已落、评估为空」的竞态残留。
+- **根因（仿真/映射）**：V3.12.12 让 `sudden_cross`/动物参与者同样复用场景事件的远距离放行条件（`relative_distance longitudinal < 39`），与「车靠近时突然窜入」的测试目的冲突；`mapper` 将动物保留 `source_behavior_type=sudden_cross` 与 `animal_kind/object_kind`，但注册时只按行为名判断。
+- **根因（SIL 链路/车端算法）**：`frame/tick=2` 使 50Hz 场景步长对应 0.04s 物理时间（2×），V3.12.11 用 `_SIL_WAYPOINT_PACE_FACTOR=2.0` 拉长路线只是表象适配；V3.12.8 起 `_check_world_frame_advance` 仅做 30s 限频告警而不纠偏。全 `src` 仅 `scene_runner_service.py` 一处 `world.tick()`，外部第二 tick 源（诊断脚本/残留客户端）需现场排查，代码层提供运行期自适应兜底。
+
+### 二、变更
+
+1. **`src/hunter_sim/platform_adapter/executor.py`**：
+   - `_on_state_change`：`to_platform_status(raw)` 落入 `TERMINAL_STATUSES` 的终态快照直接忽略（仅 DEBUG 日志），终态由收尾路径落库。
+   - `_persist_progress`：终态快照不再写 `status`/`carla_status`/`phase`，仍刷新 `progress_percent`/`current_time_s`/`collisions`/`lane_invasions`/`ego_state`/`actors_count`/录制态，避免提前写终态。
+   - `_complete_instance`：已是 `succeeded` 但 `result` 缺有效非空 `evaluation` 的旧竞态残留若为 `PLATFORM_SUCCEEDED` 且 `evaluation` 为空，则打 WARNING `already succeeded without evaluation result; re-evaluating to repair legacy race residue` 并继续评估/写产物/发布覆写；其它终态保持幂等不覆写。
+2. **`src/hunter_sim/scene_runner/builtin_scenario.py`**：
+   - 新增 `_DYNAMIC_DASH_BEHAVIORS = {"sudden_cross","occluded_dash","child_chase_ball","animal_crossing"}`、`_ANIMAL_WALKER_KINDS = {"animal","dog","cat","deer"}` 与 `_is_dynamic_dash_walker()`（行为名、`animal_kind` 非空或动物 `object_kind`）。
+   - 注册脚本化 walker 时动态窜入类忽略预设 `release_trigger`（`release_trigger=None, release_source=""`），保持 `mode="dash"`、`waiting=True`、`dash_speed_ms=4.5`；`_advance_scripted_walkers` 动态分支按 `cross_time=cross_dist/max(dash_speed,0.5)`、`trigger_m=max(4.0,min(20.0,ego_speed*cross_time*0.8+1.0))` 放行并新增 `scripted_walker_release: actor=... source=dynamic_proximity ...` INFO 日志；普通 `cross` 保持 V3.12.12 预设触发等待语义；事件 `trigger_reached` 仍由 `EventDetector` 独立产生。
+   - `_SIL_WAYPOINT_PACE_FACTOR` 2.0→**1.0**：物理时间与场景时钟 1:1 后恢复 1× 规划（218s→28 点×7.79m≈218m），`_sil_waypoint_plan` 注释同步更新；`maxItems=32` 契约不变。
+3. **`src/hunter_sim/scene_runner/scene_runner_service.py`**：
+   - 新增 `_WORLD_BASE_DELTA_S=0.02`、`_WORLD_PACE_WINDOW_TICKS=10`、`_WORLD_PACE_RATIO_TOL=0.15`、`_WORLD_MIN_FIXED_DELTA_S=0.002`；实例状态新增 `_world_frame_deltas`/`_world_fixed_delta_s`（`_run_loop_body` 起始重置）。
+   - `_check_world_frame_advance`：`delta<=0` 忽略；`delta≠1` 保留 30s 限频 WARNING；累积 10 tick 均值与当前口径偏离超阈值时调用 `_apply_world_fixed_delta` 把 `settings.synchronous_mode=True`、`fixed_delta_seconds=0.02/frame_per_tick`（钳 `[0.002,0.02]`）、`substepping=False` 应用；1× 正常场景不改设置；恢复 1 帧/tick 自动调回 0.02s；异常（Mock/已销毁世界/无设置接口）`debug` 容错不影响仿真；新增 WARNING `world_tick_pace_corrected: 实测 CARLA frame/tick≈...`。
+4. **测试（2220 → 2228 passed）**：
+   - 新增 `tests/test_v31213_sil_regressions.py` 8 项：动物 `animal_kind`/`object_kind` 映射 walker 走动态窜入；`ev-1 longitudinal<39` 记录 `trigger_reached` 但动物保持等待、贴近后以 4.5m/s 窜入并记录 `source=dynamic_proximity`；`frame/tick=2` 调 `fixed_delta_seconds` 0.02→0.01、稳定窗口不重复 apply、恢复 1× 调回 0.02；1× 不改设置；航点 1× 规划。
+   - 更新 `test_v31212_sil_crossing_triggers.py`（`sudden_cross` 忽略远距离事件，改动态接近放行并断言 `source=dynamic_proximity`）、`test_platform_adapter_executor.py`（终态快照不提前落终态、`_persist_progress` 终态不写 status、旧 succeeded 缺 evaluation 残留补评估）、`test_v31210_sil_drive_fixes.py`、`test_v31211_sil_waypoint_pace.py`（1× 航点断言与常量守护）、`test_v3128_sil_hardening.py` 版本断言 → 3.12.13。
+
+### 三、验证
+
+- 专项 `pytest tests/test_v31213_sil_regressions.py tests/test_v31212_sil_crossing_triggers.py tests/test_v31210_sil_drive_fixes.py tests/test_v31211_sil_waypoint_pace.py tests/test_platform_adapter_executor.py tests/test_v3128_sil_hardening.py -q`：**all passed**（194 passed 于核心专项集合）。
+- 全量 `pytest tests -q --ignore=tests\performance`：**2228 passed**（V3.12.12 基线 2220 + 8 新增）。顺带修复存量测试时序竞态：`tests/test_v3110_parallel_executor.py` 两处等待条件补「运行器已注册且进入 running」后再 `finish()`，消除负载下偶发 5s 超时。
+- 车端/平台：HunterEdge V0.5.9、HunterCore V1.30.7 无需变更。
+
+### 四、部署
+
+- 仿真机：`git pull` → `uv pip install -e .`（`huntersim version` 应为 `3.12.13`）→ `huntersim down && huntersim up`；镜像 tag `hunter-sim:3.12.13`。无新增必需 `.env` 变量。
+- Jetson：无动作（HunterEdge 保持 V0.5.9）。
+- 平台：无动作（HunterCore V1.30.7 无契约变更）。
+- 现场排查：确认 CARLA 服务端是否仍有除 `huntersim` 外的第二 tick 客户端（残留诊断脚本/手动控制/ROS bridge），消除后日志会自动从 `frame/tick≈2` 纠偏回 1× 并回到 `fixed_delta_seconds=0.02`。
+
+### 五、向后兼容与行为变化
+
+- 鬼探头/动物参与者不再被场景事件远距离条件放行，仅动态接近时以 4.5m/s 窜入；`trigger_reached` 事件、动作语义（`expectation_only`）与普通 `cross` 参与者行为不变；`meta.waypoints` 契约（≤32 点）不变，218s 路线由 436m 恢复 218m（依赖纠偏生效）。
+- 终态写库延迟到评估/产物/发布之后；旧 version 残留的 succeeded 缺 evaluation 实例在完成路径自动补评估覆写（带 WARNING 日志）。
+- 无新增/修改 Kafka 契约、无新增接口与必需环境变量；旧车端/平台兼容。
+- 1× 正常环境不改世界设置、不打印纠偏日志，行为与 V3.12.12 一致。
+
+### 六、文档同步
+
+- `pyproject.toml`：`version` 3.12.12 → **3.12.13**（`common/version.py::app_version()` 单一事实源）。
+- `README.md`：当前版本 3.12.13、能力清单补 V3.12.13 要点、测试基线 → 2228 passed。
+- `user_manual.md`：版本头 → V3.12.13；§5.17 补 V3.12.13 表。
+- `deployment_and_operations.md`：版本头 → V3.12.13；真 SIL 排障速查表补 V3.12.13 行；新增 `### V3.12.12 → V3.12.13` 升级章节。
+- `docs/单机部署指南.md`：版本头 → V3.12.13；补充预期补 V3.12.13 条目；故障速查表补 V3.12.13 行。
+- `.env.example`：无新增环境变量，保持不变。
+
+### 七、遗留
+
+- `frame/tick=2` 来源仍待现场确认（本机无 CARLA/ROS2）；本版代码层自适应纠偏为兜底，外部第二 tick 源消除后自动恢复 1×。
+- 行覆盖率与 `mypy strict` 未在 V3.12.13 重测（覆盖率最近基线为 V3.12.0 实测 84.85%）。
+- 车端 `colcon build` 与真 SIL 实机复测待 Jetson。
+- SIL 判据阈值（偏道 2.0m、终航点 3.0m、进度下限 20%）仍为保守初值；V3.12.12 遗留的控制帧 `sim_ts` 瞬时停留观察项待后续日志复核。

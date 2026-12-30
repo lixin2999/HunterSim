@@ -164,6 +164,15 @@ _WALKER_MAX_SPEED = 4.0
 #: 窜入速度略高于常规步速上限，突出「突然冲出」而非「慢悠悠过街」。
 _SUDDEN_CROSS_TRIGGER_M = 15.0
 _SUDDEN_CROSS_DASH_SPEED_MS = 4.5
+#: V3.12.13：按「自车实时接近」动态触发窜入的行为（鬼探头/动物窜入）。
+#: 这些参与者忽略场景事件里的远距离放行条件（例如 longitudinal < 39m），
+#: 否则自车距动物 39m 时动物就提前横穿完毕，车到达时根本看不到目标；
+#: 事件仍由 EventDetector 独立记录 trigger_reached，动作保持 expectation_only。
+_DYNAMIC_DASH_BEHAVIORS = frozenset(
+    {"sudden_cross", "occluded_dash", "child_chase_ball", "animal_crossing"}
+)
+#: 动物参与者（CARLA 0.9.16 无动物资产，映射为 walker 外观）同样按窜入处理。
+_ANIMAL_WALKER_KINDS = frozenset({"animal", "dog", "cat", "deer"})
 
 #: 横穿终点需越出路缘后保留的安全余量（米），避免行人 done 后杵在行车道上，
 #: 触发 Traffic Manager 持续刹车、把自车卡在低速。
@@ -201,10 +210,11 @@ _EGO_LANE_STEER_INTERVAL_S = 0.1
 #:   点数 clamp(ceil(路线/首选步长), 8, 32)（契约上限 32 不变），步长 = 路线/点数
 #:   并限制在 [相邻下限, 单步上限] 之间。
 #: V3.12.11：现场仿真端日志实测 CARLA frame/tick 恒为 2.00（9855 tick→19708 帧），
-#:   物理推进 ≈2× 场景时钟（trace 中「位移速率/指令速度」中位 2.04）：V3.12.10 的
-#:   185m 路线在现场仍会在 sim≈93~122s（43%~56% 时长）耗尽并提前泊车。路线长改按
-#:   节奏系数覆盖整段时长（duration×设计巡航速度×2.0，218s→436m），单步上限放宽到
-#:   16m（契约 32 点 × 16m = 512m，覆盖 2× 节奏下 ≤256s 的场景）。
+#:   物理推进 ≈2× 场景时钟；当时把路线乘 2.0 节奏系数作为表象适配并放宽单步上限到
+#:   16m。V3.12.13 起 SceneRunnerService 在运行期检测 frame/tick 并自适应调整
+#:   world.fixed_delta_seconds，使物理推进与场景时钟 1:1 对齐，路线恢复按
+#:   「duration × 设计巡航速度」1× 规划（218s→218m），单步上限保留 16m（契约
+#:   32 点 × 16m = 512m，覆盖 ≤512s 场景）。
 SIL_WAYPOINT_MIN_GAP_M = 2.0
 _SIL_WAYPOINT_MIN_GAP_M = SIL_WAYPOINT_MIN_GAP_M
 _SIL_WAYPOINT_FIRST_CLEARANCE_M = 0.30
@@ -214,8 +224,12 @@ _SIL_WAYPOINT_DESIGN_SPEED_MS = 1.0
 #: 航点规划：路线覆盖时长比例（1.0 = 覆盖整段场景时长；V3.12.10 的 0.85 在 2× 节奏下
 #: 会让车辆在末点后泊车约 1/6 场景时长，已由节奏系数取代）。
 _SIL_WAYPOINT_DURATION_FRACTION = 1.0
-#: 航点规划：内部推进节奏系数（现场实测 frame/tick≈2 → 物理推进 ≈2× 场景时钟）。
-_SIL_WAYPOINT_PACE_FACTOR = 2.0
+#: 航点规划：内部推进节奏系数。
+#: V3.12.11 曾按现场 frame/tick≈2 把路线拉长到 2× 作为表象适配；
+#: V3.12.13 起 SceneRunnerService 在运行期检测 frame/tick 并自适应调整
+#: world.fixed_delta_seconds，使物理推进与场景时钟 1:1 对齐，路线恢复按
+#: 「时长 × 设计巡航速度」1× 规划（保留常量名兼容旧引用/文档）。
+_SIL_WAYPOINT_PACE_FACTOR = 1.0
 #: 航点规划：路线下限（米，短场景仍保证足够行驶里程）。
 _SIL_WAYPOINT_MIN_ROUTE_M = 64.0
 #: 航点规划：首选步长 / 单步上限（米）与点数范围（上限对齐契约 maxItems=32）。
@@ -1935,8 +1949,8 @@ class BuiltinScenario(CustomScenarioBase):
         钳位到 [相邻下限, 单步上限]。固定 64m 路线会让长场景（duration=218s）在
         sim≈64s 就到达末点（车端置 cruise_completed 停发非零速）。
 
-        V3.12.11：现场实测 frame/tick≈2 使物理推进 ≈2× 场景时钟，路线须乘节奏系数
-        才不在场景中段再次耗尽（218s → 32 点 × 13.63m ≈ 436m）。
+        V3.12.13：运行期 ``fixed_delta_seconds`` 自适应纠偏使物理时间与场景时钟
+        1:1 对齐后，路线恢复 1× 规划（218s → 28 点 × 7.79m ≈ 218m）。
         """
         try:
             duration = float(self._config.duration_seconds)
@@ -4129,7 +4143,6 @@ class BuiltinScenario(CustomScenarioBase):
             float(getattr(destination, "y", spawn_point.y)),
             float(getattr(destination, "z", spawn_point.z)),
         )
-        is_sudden = participant.source_behavior_type == "sudden_cross"
         walker = _ScriptedWalker(
             actor=actor,
             destination=target,
@@ -4149,14 +4162,20 @@ class BuiltinScenario(CustomScenarioBase):
                 physics_setter(False)
             except Exception as exc:  # noqa: BLE001  旧版服务端/桩不支持时降级
                 logger.debug(f"Walker set_simulate_physics(False) failed: {exc}")
-        release_trigger, release_source = self._select_walker_release_trigger(participant)
+        # V3.12.13：鬼探头/动物窜入必须由自车实时接近触发（_advance_scripted_walkers
+        # 动态阈值），不得被场景事件远距离放行条件（如 longitudinal < 39m）提前放行。
+        is_sudden = self._is_dynamic_dash_walker(participant)
+        if is_sudden:
+            release_trigger, release_source = None, ""
+        else:
+            release_trigger, release_source = self._select_walker_release_trigger(participant)
         if is_sudden:
             walker.mode = "dash"
             walker.waiting = True
             walker.dash_speed_ms = _SUDDEN_CROSS_DASH_SPEED_MS
-            if release_trigger is None:
-                # 无场景预设触发时的旧版兜底：自车贴近到动态距离才窜入
-                walker.trigger_distance_m = _SUDDEN_CROSS_TRIGGER_M
+            # 兼容字段：保留旧触发距离供日志/排障；实际阈值在动态推进分支按
+            # 自车速度×横穿时长计算
+            walker.trigger_distance_m = _SUDDEN_CROSS_TRIGGER_M
         else:
             # V3.12.12：普通横穿同样遵守场景预设触发条件，命中前原地等待
             walker.waiting = release_trigger is not None
@@ -4175,7 +4194,8 @@ class BuiltinScenario(CustomScenarioBase):
             )
         elif is_sudden:
             timing_note = (
-                f" [wait until ego<{_SUDDEN_CROSS_TRIGGER_M:.0f}m then dash "
+                f" [wait until ego approaches (dynamic proximity, fallback<"
+                f"{_SUDDEN_CROSS_TRIGGER_M:.0f}m) then dash "
                 f"{_SUDDEN_CROSS_DASH_SPEED_MS:.1f}m/s]"
             )
         else:
@@ -4193,6 +4213,27 @@ class BuiltinScenario(CustomScenarioBase):
             _format_distance(self._distance_to_ego(spawn_point)),
             timing_note,
         )
+
+    @staticmethod
+    def _is_dynamic_dash_walker(participant: TrafficParticipantConfig) -> bool:
+        """是否按「自车实时接近才窜入」执行（V3.12.13）。
+
+        命中两类参与者：
+        - 平台行为为鬼探头/突然窜入类（``sudden_cross`` / ``occluded_dash`` /
+          ``child_chase_ball`` / ``animal_crossing``）；
+        - 动物参与者（``animal_kind`` 非空或 ``object_kind`` 属于动物种类）。
+        这些参与者由动态接近阈值放行并记录 ``source=dynamic_proximity``，
+        不再复用场景事件的远距离放行条件；事件检测器仍独立记录
+        ``trigger_reached``（仅记录，不作为参与者放行动作）。
+        """
+        behavior = (participant.source_behavior_type or "").strip().lower()
+        if behavior in _DYNAMIC_DASH_BEHAVIORS:
+            return True
+        animal_kind = (participant.animal_kind or "").strip().lower()
+        if animal_kind:
+            return True
+        object_kind = (participant.object_kind or "").strip().lower()
+        return object_kind in _ANIMAL_WALKER_KINDS
 
     def _select_walker_release_trigger(
         self, participant: TrafficParticipantConfig
@@ -4328,6 +4369,19 @@ class BuiltinScenario(CustomScenarioBase):
                         if gap > trigger_m:
                             continue  # 自车尚远，保持在路缘等待
                         walker.waiting = False  # 时机已到，发起快速窜入
+                        # V3.12.13：动态放行补同上行日志口径的 release 记录，
+                        # 现场可按 source=dynamic_proximity 区分预设事件放行。
+                        logger.info(
+                            "scripted_walker_release: actor=%s source=dynamic_proximity "
+                            "trigger=gap<=%.2fm(gap=%.2fm,ego_speed=%.2fm/s,dash=%.1fm/s) "
+                            "sim_time=%.2fs",
+                            int(getattr(walker.actor, "id", -1)),
+                            trigger_m,
+                            gap,
+                            ego_speed,
+                            dash_speed,
+                            float(self.elapsed_seconds),
+                        )
                     elif walker.release_trigger is not None:
                         continue  # 等场景预设触发条件命中（_release_scripted_walkers）
                     else:

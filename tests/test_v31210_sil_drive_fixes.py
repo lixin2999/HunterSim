@@ -12,10 +12,12 @@
   · 目标阶跃（1.0→0.5→0.0→1.0）与外部掉速扰动后能恢复稳定跟踪。
 - SIL 航点按场景时长自适应覆盖（``_sil_waypoint_plan`` /
   ``_generate_lane_waypoints``）：
-  · 路线覆盖 ≈ duration × 1.0 × 覆盖比例（V3.12.11 起比例 1.0 并乘节奏系数 2.0，
+  · 路线覆盖 ≈ duration × 1.0 × 覆盖比例（V3.12.13 起比例 1.0、节奏系数恢复 1.0，
     见 ``test_v31211_sil_waypoint_pace.py``），点数 clamp 到 [8, 32]
     （契约 maxItems=32），步长限制在 [2, 16] m；
-  · 218s 场景产出 32 点×13.63m ≈ 436m（旧 16×4m=64m 使车 sim≈64s 抵达末点后车端
+  · V3.12.13 起物理时间与场景时钟 1:1 对齐后恢复 1× 规划：218s 场景产出
+    28 点×7.79m ≈ 218m（V3.12.11 曾按 frame/tick≈2 乘 2.0 产出 436m；旧 16×4m=64m
+    使车 sim≈64s 抵达末点后车端
     ``cruise_completed`` 停发非零速 → 行人穿过后一直停在原地）。
 
 用桩件隔离 CARLA/Kafka，不启动线程。
@@ -312,11 +314,12 @@ class TestSilWaypointPlan:
     def test_plan_scales_with_scene_duration(self) -> None:
         scenario = _make_scenario(duration_seconds=218.0)
         count, step = scenario._sil_waypoint_plan()  # noqa: SLF001
-        # V3.12.11：218×1.0×1.0×2.0(节奏)=436m → ceil(436/8)=55 → clamp 32；步长 436/32
-        assert count == _SIL_WAYPOINT_MAX_COUNT
-        assert step == pytest.approx(218.0 * 2.0 / 32.0)
+        # V3.12.13：物理时间与场景时钟 1:1 对齐后恢复 1× 规划：
+        # 218×1.0×1.0=218m → ceil(218/8)=28 点；步长 218/28
+        assert count == 28
+        assert step == pytest.approx(218.0 / 28.0)
         coverage = count * step
-        assert coverage >= 218.0 * 2.0 - 1e-6
+        assert coverage >= 218.0 - 1e-6
         assert coverage >= 64.0  # 长场景远大于旧固定 64m
 
     def test_short_scene_uses_route_floor(self) -> None:
@@ -329,8 +332,8 @@ class TestSilWaypointPlan:
         scenario = _make_scenario(duration_seconds=400.0)
         count, step = scenario._sil_waypoint_plan()  # noqa: SLF001
         assert count == _SIL_WAYPOINT_MAX_COUNT  # 契约 meta.waypoints maxItems=32
-        # 400×2.0/32=25 → 单步上限 16m 钳位
-        assert step == pytest.approx(_SIL_WAYPOINT_MAX_STEP_M)
+        # V3.12.13：400×1.0/32=12.5m（≤ 单步上限 16m）
+        assert step == pytest.approx(12.5)
 
     @pytest.mark.parametrize("duration", [5.0, 60.0, 120.0, 218.0, 300.0, 3600.0])
     def test_plan_bounds_hold_for_any_duration(self, duration: float) -> None:
@@ -405,7 +408,7 @@ class TestGenerateLaneWaypointsUsesPlan:
         # 首点落在出生前方 > first clearance，总覆盖 ≈ plan_count × step
         assert points[0]["x"] - spawn.x == pytest.approx(expected_step, abs=0.02)
         total_span = points[-1]["x"] - spawn.x
-        assert total_span >= 218.0 * 2.0 - expected_step  # V3.12.11：≈436m 覆盖
+        assert total_span >= 218.0 - expected_step  # V3.12.13：≈218m 1× 覆盖
 
         scenario._publish_sil_waypoints(world)  # noqa: SLF001
         assert len(recorded) == 1

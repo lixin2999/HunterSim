@@ -992,9 +992,22 @@ class SimulationExecutor:
         record = context.record
         instance_id = record.instance_id
         # V3.11.0：已被看门狗/取消落终态的实例不再覆写为 SUCCEEDED
+        # V3.12.13：兼容旧版终态竞态残留——状态曾被进度/状态回调提前写成
+        # succeeded 但 result 缺 evaluation（/viz 显示“无评估结果”）；此类记录
+        # 继续走完评估/产物/发布并覆写终态，其余终态（failed/canceled/已有评估）
+        # 仍保持幂等不覆写。
         current = self._store.get(instance_id)
         if current is not None and current.status in TERMINAL_STATUSES:
-            return
+            existing = current.result if isinstance(current.result, dict) else {}
+            existing_eval = existing.get("evaluation")
+            has_eval = isinstance(existing_eval, dict) and bool(existing_eval)
+            if current.status != PLATFORM_SUCCEEDED or has_eval:
+                return
+            logger.warning(
+                "Instance %s already succeeded without evaluation result; "
+                "re-evaluating to repair legacy race residue",
+                instance_id,
+            )
         elapsed = snapshot.elapsed_seconds if snapshot is not None else record.total_time_s
         evaluation = self._evaluate(context, completed=True)
         artifacts = self._write_artifacts(context, evaluation)
@@ -1421,6 +1434,19 @@ class SimulationExecutor:
         record = self._store.get(instance_id)
         if record is None or record.status in TERMINAL_STATUSES:
             return
+        # V3.12.13：运行器进入 COMPLETED/FAILED 只说明场景循环收束，终态必须由
+        # _complete_instance（先评估/写产物/发布）或 _fail_instance/取消/看门狗
+        # 路径落库。这里若提前把 COMPLETED 映射为 succeeded 写库，_await_completion
+        # 随后调用 _complete_instance 会被“已是终态”挡住跳过评估，最终出现
+        # “succeeded / COMPLETED 但无评估结果”。终态快照直接忽略，由收尾路径处理。
+        if to_platform_status(raw) in TERMINAL_STATUSES:
+            logger.debug(
+                "Ignore terminal runner snapshot in state callback: "
+                "instance=%s raw=%s (terminal state is owned by completion path)",
+                instance_id,
+                raw,
+            )
+            return
         message = "paused" if raw == "PAUSED" else (snapshot.error_message or None)
         self._store.patch(
             instance_id,
@@ -1443,11 +1469,15 @@ class SimulationExecutor:
         context.last_progress_at = now
         runner = context.runner
         events = _detected_events(runner)
+        raw_status = snapshot.status.value.upper()
+        platform_status = to_platform_status(raw_status)
+        # V3.12.13：与 _on_state_change 同口径——进度落库不得提前写终态。
+        # snapshot 为 COMPLETED/FAILED 时只刷新进度/指标等非终态字段，status/
+        # carla_status/phase 留给 _complete_instance/_fail_instance 评估后落库。
+        terminal_snapshot = platform_status in TERMINAL_STATUSES
         fields: dict[str, Any] = {
             "progress_percent": round(snapshot.progress * 100.0, 3),
             "current_time_s": round(snapshot.elapsed_seconds, 3),
-            "status": to_platform_status(snapshot.status.value.upper()),
-            "carla_status": snapshot.status.value.upper(),
             "collisions": sum(
                 1 for event in events if getattr(event, "event_type", "") == "collision"
             ),
@@ -1455,11 +1485,14 @@ class SimulationExecutor:
                 1 for event in events if getattr(event, "event_type", "") == "lane_invasion"
             ),
         }
-        # V3.11.0：显式 phase 随进度透出（低磁盘停录 → DEGRADED）
-        phase = _phase_of(snapshot.status.value.upper(), "")
-        if context.recording_stopped == "low_disk" and phase == "RUNNING":
-            phase = "DEGRADED"
-        fields["phase"] = phase
+        if not terminal_snapshot:
+            fields["status"] = platform_status
+            fields["carla_status"] = raw_status
+            # V3.11.0：显式 phase 随进度透出（低磁盘停录 → DEGRADED）
+            phase = _phase_of(raw_status, "")
+            if context.recording_stopped == "low_disk" and phase == "RUNNING":
+                phase = "DEGRADED"
+            fields["phase"] = phase
         ego = _runner_ego_state(runner)
         if ego:
             # V3.11.0：进度快照打标仿真时钟与 run_id（平台/回放包对齐用）

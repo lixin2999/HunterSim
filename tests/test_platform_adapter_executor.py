@@ -587,20 +587,24 @@ class TestStateCallbacks:
         assert current.progress_percent == pytest.approx(50.0)
         assert current.current_time_s == pytest.approx(15.0)
 
-    def test_on_state_change_persists_failure(
+    def test_on_state_change_ignores_terminal_snapshot(
         self, store: InstanceStore, executor: SimulationExecutor
     ) -> None:
+        """V3.12.13：运行器终态快照不得提前写终态，由 _complete_instance/_fail_instance 落库。"""
         record = _new_record(store, status="running", carla_status="RUNNING")
         executor._scene_instances["scene-1"] = record.instance_id  # noqa: SLF001
         executor._on_state_change(  # noqa: SLF001
             _snapshot(SceneStatus.FAILED, progress=0.2, error_message="collision")
         )
+        executor._on_state_change(  # noqa: SLF001
+            _snapshot(SceneStatus.COMPLETED, progress=1.0)
+        )
 
         current = store.get(record.instance_id)
         assert current is not None
-        assert current.status == "failed"
-        assert current.carla_status == "FAILED"
-        assert current.message == "collision"
+        assert current.status == "running"
+        assert current.carla_status == "RUNNING"
+        assert current.message is None
 
     def test_on_state_change_ignores_unmapped_scene(
         self, store: InstanceStore, executor: SimulationExecutor
@@ -627,6 +631,67 @@ class TestStateCallbacks:
         assert current.carla_status == "RUNNING"
         assert current.ego_state["x"] == pytest.approx(1.0)
         assert context.last_progress_at > 0
+
+    def test_persist_progress_terminal_snapshot_does_not_write_terminal_status(
+        self, store: InstanceStore, executor: SimulationExecutor, runner: _FakeRunner
+    ) -> None:
+        """V3.12.13：进度落库遇到 COMPLETED 快照只更新进度，不提前把实例写成 succeeded。"""
+        record = _new_record(store, status="running", carla_status="RUNNING")
+        runner.snapshot = _snapshot(
+            SceneStatus.COMPLETED, progress=1.0, elapsed_seconds=30.0
+        )
+        context = _context(record, runner)
+
+        executor._persist_progress(context)  # noqa: SLF001
+
+        current = store.get(record.instance_id)
+        assert current is not None
+        assert current.status == "running"
+        assert current.carla_status == "RUNNING"
+        assert current.progress_percent == pytest.approx(100.0)
+        assert current.current_time_s == pytest.approx(30.0)
+
+    def test_complete_instance_repairs_legacy_succeeded_without_evaluation(
+        self,
+        store: InstanceStore,
+        executor: SimulationExecutor,
+        runner: _FakeRunner,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """V3.12.13：旧竞态残留（succeeded 但无 evaluation）重跑完成路径补齐评估。"""
+        record = _new_record(store)
+        store.patch(
+            record.instance_id,
+            status="succeeded",
+            carla_status="COMPLETED",
+            progress_percent=100.0,
+            result={"success": True},
+        )
+        context = _context(store.get(record.instance_id) or record, runner)
+        evaluation = SimpleNamespace(
+            passed=True,
+            verdict="PASSED",
+            invalid_reasons=[],
+            success_criteria={"ok": True},
+            to_dict=lambda: {"verdict": "PASSED", "safety_rules": {}},
+        )
+        calls: list[str] = []
+        monkeypatch.setattr(executor, "_evaluate", lambda *a, **k: calls.append("eval") or evaluation)
+        monkeypatch.setattr(executor, "_write_artifacts", lambda *a, **k: [])
+        monkeypatch.setattr(executor, "_write_replay_bundle", lambda *a, **k: [])
+        monkeypatch.setattr(executor, "_upload_recording", lambda *a, **k: None)
+        monkeypatch.setattr(executor, "_publish", lambda *a, **k: None)
+        monkeypatch.setattr(executor, "_publish_node_result", lambda *a, **k: None)
+
+        executor._complete_instance(context, _snapshot(SceneStatus.COMPLETED))  # noqa: SLF001
+
+        current = store.get(record.instance_id)
+        assert current is not None
+        assert calls == ["eval"]
+        assert current.status == "succeeded"
+        assert current.result is not None
+        assert isinstance(current.result.get("evaluation"), dict)
+        assert current.result["evaluation"]["verdict"] == "PASSED"
 
     def test_persist_progress_syncs_live_participant_count(
         self, store: InstanceStore, executor: SimulationExecutor, runner: _FakeRunner

@@ -100,31 +100,33 @@ class TestPaceConstants:
     def test_pace_constants(self) -> None:
         assert _SIL_WAYPOINT_DESIGN_SPEED_MS == 1.0
         assert _SIL_WAYPOINT_DURATION_FRACTION == 1.0
-        assert _SIL_WAYPOINT_PACE_FACTOR == 2.0
+        # V3.12.13：物理时间/场景时钟 1:1 对齐，路线恢复 1× 规划
+        assert _SIL_WAYPOINT_PACE_FACTOR == 1.0
         assert _SIL_WAYPOINT_MAX_STEP_M == 16.0
         assert _SIL_WAYPOINT_MIN_GAP_M == SIL_WAYPOINT_MIN_GAP_M == 2.0
 
 
 class TestPacePlanning:
-    def test_218s_scene_covers_full_duration_at_double_pace(self) -> None:
+    def test_218s_scene_covers_full_duration_at_unit_pace(self) -> None:
         scenario = _make_scenario(duration_seconds=218.0)
         count, step = scenario._sil_waypoint_plan()  # noqa: SLF001
-        assert count == _SIL_WAYPOINT_MAX_COUNT
-        assert step == pytest.approx(218.0 * 2.0 / 32.0)
+        # 218m → ceil(218/8)=28 点 → step=218/28
+        assert count == 28
+        assert step == pytest.approx(218.0 / 28.0)
         coverage = count * step
-        # 2× 节奏下的覆盖时长 = 路线长 / (设计巡航速度 × 节奏系数) ≥ 场景时长
+        # 1× 节奏下的覆盖时长 = 路线长 / (设计巡航速度 × 节奏系数) ≥ 场景时长
         pace_speed = _SIL_WAYPOINT_DESIGN_SPEED_MS * _SIL_WAYPOINT_PACE_FACTOR
         covered_s = coverage / pace_speed
         assert covered_s >= 218.0 - 1e-6
-        # 远大于现场修复前固定 64m 路线（2× 节奏下仅 ~32s 覆盖）
-        assert coverage >= 64.0 * 5
+        # 远大于现场修复前固定 64m 路线
+        assert coverage >= 218.0
 
     def test_medium_scene_covers_exact_duration(self) -> None:
         scenario = _make_scenario(duration_seconds=100.0)
         count, step = scenario._sil_waypoint_plan()  # noqa: SLF001
-        # 100×1.0×1.0×2.0=200 → ceil(200/8)=25 点 → step=8.0
-        assert count == 25
-        assert step == pytest.approx(8.0)
+        # 100×1.0×1.0=100 → ceil(100/8)=13 点 → step=100/13
+        assert count == 13
+        assert step == pytest.approx(100.0 / 13.0)
 
     def test_route_floor_keeps_short_scene(self) -> None:
         scenario = _make_scenario(duration_seconds=20.0)

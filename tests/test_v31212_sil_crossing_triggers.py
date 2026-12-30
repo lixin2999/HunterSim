@@ -16,11 +16,16 @@
 - 命中前保持出生点，命中同一 tick 即以场景速度横穿/窜入；无触发条件时
   保持旧版行为（普通横穿立即走、``sudden_cross`` 走自车接近动态兜底）。
 
+V3.12.13 现场复核：``sudden_cross`` / 动物参与者忽略场景事件远距离放行条件
+（如 ``longitudinal < 39``），改由自车动态接近阈值触发窜入（事件仍独立记录
+``trigger_reached``）；普通 ``cross`` 保持上面的场景预设触发等待语义。
+
 用桩件隔离 CARLA/Kafka，不启动线程。
 """
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -276,7 +281,8 @@ class TestWalkerRegistrationWaitsForPreset:
         assert walker.release_source == "event:ev-1"
         assert walker.speed_ms == pytest.approx(1.2)
 
-    def test_sudden_cross_uses_scene_event_and_keeps_dash_speed(self) -> None:
+    def test_sudden_cross_ignores_far_scene_event_and_keeps_dash_speed(self) -> None:
+        """V3.12.13：sudden_cross 忽略远距离场景事件放行，改走动态接近触发。"""
         scenario = _make_scenario(
             events=[_distance_event("ev-1", 39.0, relation="longitudinal")]
         )
@@ -287,8 +293,9 @@ class TestWalkerRegistrationWaitsForPreset:
         walker = scenario._scripted_walkers[0]  # noqa: SLF001
         assert walker.mode == "dash"
         assert walker.waiting is True
-        assert walker.release_trigger is not None
-        assert walker.release_source == "event:ev-1"
+        assert walker.release_trigger is None
+        assert walker.release_source == ""
+        assert walker.trigger_distance_m == pytest.approx(_SUDDEN_CROSS_TRIGGER_M)
         assert walker.dash_speed_ms == pytest.approx(_SUDDEN_CROSS_DASH_SPEED_MS)
 
     def test_sudden_cross_without_trigger_keeps_legacy_fallback(self) -> None:
@@ -365,7 +372,11 @@ class TestWalkerReleaseAndTickOrder:
         events = scenario._event_detector.detected_events  # noqa: SLF001
         assert len(events) == 1 and events[0].event_id == "ev-1"
 
-    def test_tick_sudden_cross_dashes_at_preset_speed_after_event(self) -> None:
+    def test_tick_sudden_cross_waits_for_dynamic_proximity_not_far_event(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """V3.12.13：事件 trigger_reached 照常记录，但动物只在自车逼近时以 4.5m/s 窜出。"""
+        caplog.set_level(logging.INFO, logger="hunter_sim.scene_runner.builtin_scenario")
         scenario = _make_scenario(
             events=[_distance_event("ev-1", 25.0, relation="longitudinal")]
         )
@@ -377,20 +388,35 @@ class TestWalkerReleaseAndTickOrder:
         walker = scenario._scripted_walkers[0]  # noqa: SLF001
         assert walker.dash_speed_ms == pytest.approx(4.5)
 
-        # 初始纵向距离 40m > 25m：等待；再接近到 24m 放行
+        # 初始纵向距离 40m：等待
         scenario.tick(None, 0.10, 0.10)
         assert walker.waiting is True
         assert actor._transform.location.y == pytest.approx(0.0)  # noqa: SLF001
 
-        actor._transform = MockTransform(  # noqa: SLF001
-            MockLocation(4.0, 0.0, 0.5), MockRotation(yaw=0.0)
+        # 自车接近到 24m（纵向 <25）：场景事件记录 trigger_reached，
+        # 但动物不得被远距离事件提前放行，仍原地等待。
+        ego._transform = MockTransform(  # noqa: SLF001
+            MockLocation(-4.0, 0.0, 0.5), MockRotation(yaw=0.0)
         )
-        walker.destination = (4.0, 12.0, 0.5)
+        walker.destination = (20.0, 12.0, 0.5)
         scenario.tick(None, 0.20, 0.10)
+        assert walker.waiting is True
+        assert actor._transform.location.y == pytest.approx(0.0)  # noqa: SLF001
+        events = scenario._event_detector.detected_events  # noqa: SLF001
+        assert len(events) == 1 and events[0].event_id == "ev-1"
+
+        # 自车贴近到动态阈值内（gap=4m ≤ 1m/s×cross_time×0.8+1）：
+        # 立即以 4.5m/s × 0.10s 窜入，并记录 dynamic_proximity 放行日志。
+        ego._transform = MockTransform(  # noqa: SLF001
+            MockLocation(16.0, 0.0, 0.5), MockRotation(yaw=0.0)
+        )
+        scenario.tick(None, 0.30, 0.10)
         assert walker.waiting is False
-        # 4.5m/s × 0.10s（不是普通步速 4.0m/s，也非等到自车贴近）
         assert actor._transform.location.y == pytest.approx(0.45)  # noqa: SLF001
         assert ego._velocity.x == pytest.approx(1.0)  # noqa: SLF001
+        assert any(
+            "source=dynamic_proximity" in record.getMessage() for record in caplog.records
+        )
 
     def test_participant_trigger_releases_before_scene_event_threshold(self) -> None:
         scenario = _make_scenario(events=[_distance_event("ev-1", 15.0)])

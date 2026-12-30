@@ -84,6 +84,16 @@ _NOT_EXECUTED = object()
 #: 两个线程并发操作导致 Windows fail-fast（0xC0000409）。
 _CALLBACK_DRAIN_S = 0.5
 
+#: V3.12.13：世界节拍自适应纠偏参数。场景中心步长固定 0.02s（50Hz）；
+#: 若检测到 CARLA frame/tick≠1（外部 tick 源导致每轮 world.tick() 物理推进
+#: N×0.02s），则把 world.fixed_delta_seconds 调整为 0.02/N，使每个场景步长的
+#: 物理推进重新与场景时钟 1:1 对齐（否则车速/转向响应 2× 造成纵向抖动与横向
+#: 摇摆）。按最近窗口均值判断，带迟滞阈值，frame/tick=1 的正常环境不改任何设置。
+_WORLD_BASE_DELTA_S = 0.02
+_WORLD_PACE_WINDOW_TICKS = 10
+_WORLD_PACE_RATIO_TOL = 0.15
+_WORLD_MIN_FIXED_DELTA_S = 0.002
+
 
 class SceneRunnerService:
     """场景运行服务主类。
@@ -226,6 +236,9 @@ class SceneRunnerService:
         # V3.12.8：CARLA world frame 推进诊断（frame/tick≠1 告警限频，报告 §6.2-6）
         self._last_world_frame: Optional[int] = None
         self._world_frame_warn_at: float = 0.0
+        # V3.12.13：frame/tick 自适应纠偏状态（窗口均值 + 当前 fixed_delta 口径）
+        self._world_frame_deltas: list[int] = []
+        self._world_fixed_delta_s: float = _WORLD_BASE_DELTA_S
 
     @property
     def sim_clock(self) -> tuple[float, int]:
@@ -810,6 +823,8 @@ class SceneRunnerService:
         self._accel_ema = 0.0
         self._last_world_frame = None
         self._world_frame_warn_at = 0.0
+        self._world_frame_deltas = []
+        self._world_fixed_delta_s = delta_seconds
         # V3.12.4：场景超时改仿真时钟主判据（与 duration 同源 sim_time = tick×0.02）。
         # 旧版用墙钟 timeout_seconds：RTF 0.29 时 655.8s 墙钟只推进到 sim 190.1s
         # （duration 218.6 未达）就被误判 FAILED("Timeout")。墙钟硬上限仅兜底
@@ -957,12 +972,14 @@ class SceneRunnerService:
                 time.sleep(sleep_time)
 
     def _check_world_frame_advance(self, tick_count: int) -> None:
-        """核对 CARLA ``world.tick()`` 是否 1:1 推进（V3.12.8，报告 §6.2-6）。
+        """核对 CARLA ``world.tick()`` 是否 1:1 推进并运行期自适应纠偏（V3.12.13）。
 
-        ``frame/tick=2`` 会使 CARLA 帧与场景时钟错位（上行信封已改用 scene 时钟，
-        但外部诊断脚本仍按 CARLA frame 折算时间轴）。若帧差 ≠ 1 说明存在其它
-        tick 源（残留客户端/TM 异步/非同步模式），节点日志限频 30s 提醒一次。
-        读快照失败（Mock/已销毁世界）静默忽略，不影响仿真。
+        V3.12.8 只做限频告警；现场 ``frame/tick`` 恒为 2.00 时每个场景步长
+        （场景时钟 0.02s）实际推进 0.04s 物理时间，车速/横向响应相对指令快 2×，
+        造成纵向速度环抖动与横向控制器过调摇摆。本版在检测窗口内实测帧推进
+        均值后，把 ``world.fixed_delta_seconds`` 调整为 ``0.02 / 实测帧/步``
+        （2× 时 0.02→0.01，每步 2 帧合计仍 0.02s），使物理时间与场景时钟对齐；
+        外部 tick 源消失（恢复 1×）时再自动调回 0.02s。正常 1× 场景不改设置。
         """
         try:
             snapshot = self._world.get_snapshot()
@@ -974,18 +991,75 @@ class SceneRunnerService:
         if prev is None:
             return
         delta = frame - prev
-        if delta == 1:
+        if delta <= 0:
+            return  # 帧停滞：无法据此纠偏，保留原告警由运行主循环兜底
+        if delta != 1:
+            now = time.monotonic()
+            if not (
+                self._world_frame_warn_at > 0.0
+                and now - self._world_frame_warn_at < 30.0
+            ):
+                self._world_frame_warn_at = now
+                logger.warning(
+                    "CARLA world frame advanced by %d per tick (tick=%d frame=%d)："
+                    "存在其它 tick 源或非同步模式（frame/tick≠1 会使 CARLA 帧时间 2×/停滞）",
+                    delta,
+                    tick_count,
+                    frame,
+                )
+        self._world_frame_deltas.append(delta)
+        if len(self._world_frame_deltas) < _WORLD_PACE_WINDOW_TICKS:
             return
-        now = time.monotonic()
-        if self._world_frame_warn_at > 0.0 and now - self._world_frame_warn_at < 30.0:
+        average = sum(self._world_frame_deltas) / float(len(self._world_frame_deltas))
+        self._world_frame_deltas.clear()
+        if average <= 0.0:
             return
-        self._world_frame_warn_at = now
+        current_delta = float(self._world_fixed_delta_s) or _WORLD_BASE_DELTA_S
+        current_ratio = _WORLD_BASE_DELTA_S / current_delta
+        if abs(average - current_ratio) <= max(
+            _WORLD_PACE_RATIO_TOL * current_ratio, 0.05
+        ):
+            return
+        target_delta = _WORLD_BASE_DELTA_S / average
+        target_delta = max(_WORLD_MIN_FIXED_DELTA_S, min(_WORLD_BASE_DELTA_S, target_delta))
+        if abs(target_delta - current_delta) < 1e-4:
+            return
+        self._apply_world_fixed_delta(
+            target_delta, tick_count, frame, average, current_delta
+        )
+
+    def _apply_world_fixed_delta(
+        self,
+        fixed_delta_s: float,
+        tick_count: int,
+        frame: int,
+        measured_frames_per_tick: float,
+        previous_delta_s: float,
+    ) -> None:
+        """运行期把世界固定步长改到 ``fixed_delta_s``（仅 owner tick 线程调用）。"""
+        try:
+            settings = self._world.get_settings()
+            if settings is None:
+                return
+            settings.synchronous_mode = True
+            settings.fixed_delta_seconds = fixed_delta_s
+            settings.substepping = False
+            self._world.apply_settings(settings)
+        except Exception as exc:  # noqa: BLE001  Mock/已销毁世界无设置接口
+            logger.debug(f"World fixed delta adapt failed: {exc}")
+            return
+        self._world_fixed_delta_s = fixed_delta_s
         logger.warning(
-            "CARLA world frame advanced by %d per tick (tick=%d frame=%d)："
-            "存在其它 tick 源或非同步模式（frame/tick≠1 会使 CARLA 帧时间 2×/停滞）",
-            delta,
+            "world_tick_pace_corrected: 实测 CARLA frame/tick≈%.2f（tick=%d frame=%d），"
+            "world.fixed_delta_seconds 由 %.4fs 自适应调整为 %.4fs，使每个场景步长 %.3fs "
+            "的物理推进与仿真时钟对齐（1:1）；请同时排查外部 tick 源"
+            "（诊断脚本/第二客户端/残留桥接进程）",
+            measured_frames_per_tick,
             tick_count,
             frame,
+            previous_delta_s,
+            fixed_delta_s,
+            _WORLD_BASE_DELTA_S,
         )
 
     def _restore_async(self) -> None:

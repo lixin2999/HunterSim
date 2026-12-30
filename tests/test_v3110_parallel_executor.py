@@ -429,7 +429,17 @@ class TestParallelExecution:
             executor.start()
             executor.submit(record_a)
             executor.submit(record_b)
-            assert _wait(lambda: pool.active_count == 2), "同场景不同用例应并行"
+            # V3.12.13：等待两个运行器都已注册并进入 running，再调用 finish()；
+            # 只在 pool.active_count==2 时 finish 可能早于 ensure_runner 注册/start
+            # （finish 后被 start 重置为存活），导致偶发 5s 超时。
+            assert _wait(
+                lambda: pool.active_count == 2
+                and len(plane.runners) == 2
+                and all(
+                    (store.get(iid) or record_a).status == "running"
+                    for iid in ("inst-k1", "inst-k2")
+                )
+            ), "同场景不同用例应并行"
             for runner in plane.runners.values():
                 runner.finish()
             assert _wait(
@@ -537,7 +547,11 @@ class TestBusyRequeue:
             store.insert(record)
             executor.start()
             executor.submit(record)
-            assert _wait(lambda: pool.active_count == 1), "占用竞态应退避后重新装配"
+            assert _wait(
+                lambda: pool.active_count == 1
+                and "inst-r1" in plane.runners
+                and (store.get("inst-r1") or record).status == "running"
+            ), "占用竞态应退避后重新装配"
             plane.runners["inst-r1"].finish()
             assert _wait(
                 lambda: (store.get("inst-r1") or record).status == "succeeded"
